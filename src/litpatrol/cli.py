@@ -4,9 +4,15 @@
     PYTHONPATH=src python -m litpatrol run --trap-pack trap_pack
     PYTHONPATH=src python -m litpatrol run --live
     PYTHONPATH=src python -m litpatrol redrive [--item ID]
+    PYTHONPATH=src python -m litpatrol verify-traces [DIR]
 
 Exit codes: 0 = reconciled success · 2 = failed (scan error or watchdog
-mismatch; watermark NOT advanced) · 3 = killed by STOP file.
+mismatch; watermark NOT advanced) · 3 = killed by STOP file ·
+4 = another run holds the single-instance lock (nothing recorded).
+
+A run takes an exclusive lockfile (<root>/.litpatrol.lock, see
+runlock.py) before writing anything; a concurrent invocation aborts
+with exit 4 instead of interleaving writes with the run in progress.
 
 Kill switch: a file named STOP in the project root (or
 $LITPATROL_STOP_FILE) is checked before EVERY write action. If it is
@@ -25,17 +31,18 @@ import time
 import uuid
 
 from . import (ACTIONS, MAX_ARCHIVED_PER_RUN, MAX_ITEMS_PER_RUN,
-               MAX_ITEMS_PER_SOURCE_PER_RUN,
+               MAX_ITEMS_PER_SOURCE_PER_RUN, MAX_ITEM_TEXT_CHARS,
                MAX_VERSIONS_PER_TITLE_PER_RUN)
-from . import advisor, quarantine, reviewqueue, score
+from . import advisor, quarantine, reviewqueue, scan, score
 from .archive import archive_item, slug_for, update_index
 from .brief import build_brief
 from .config import load_topics, load_yaml, project_root
 from .dedupe import (COMBINED_DEAD_LETTER_RUNS, DEAD_LETTER_THRESHOLDS,
                     Archive, classify_failure, title_hash)
 from .monitor import Monitor, human_report
+from .runlock import LockHeld, RunLock
 from .scan import scan_arxiv, scan_documents, scan_fixture, scan_rss
-from .trace import TraceWriter, new_run_id
+from .trace import TraceWriter, new_run_id, verify_trace_file
 from .watchdog import reconcile, verify_integrity
 
 
@@ -303,6 +310,32 @@ def _process_item(ctx: RunContext, item: dict, topics: dict) -> None:
                   "first_seen_run": ctx.run_id, "checks": [],
                   "security_topic": security}
 
+    # 1b. Per-item text cap: normalisation, scoring and the pattern
+    #     scan all run over the title + body, so one pathological
+    #     multi-MB item must not set the run's cost. Text past the
+    #     cap is DISCARDED here — before the scan, before scoring,
+    #     before any output surface (note, brief, review queue,
+    #     quarantine evidence) can see it — and the truncation is
+    #     recorded in the provenance and the trace. The item itself
+    #     is not rejected; it is processed on its first
+    #     MAX_ITEM_TEXT_CHARS characters.
+    title_text = item.get("title") or ""
+    body_text = item.get("abstract") or ""
+    if len(title_text) > MAX_ITEM_TEXT_CHARS or \
+            len(body_text) > MAX_ITEM_TEXT_CHARS:
+        item["title"] = title_text[:MAX_ITEM_TEXT_CHARS]
+        item["abstract"] = body_text[:MAX_ITEM_TEXT_CHARS]
+        prov["checks"].append(
+            f"text truncated at {MAX_ITEM_TEXT_CHARS} chars")
+        trace.event("text-truncated", item["id"], decision="truncated",
+                    reason=f"title {len(title_text)} chars, body "
+                           f"{len(body_text)} chars; processing capped "
+                           f"at {MAX_ITEM_TEXT_CHARS} chars",
+                    title=item["title"], body=item["abstract"],
+                    extra={"cap": MAX_ITEM_TEXT_CHARS,
+                           "title_chars": len(title_text),
+                           "body_chars": len(body_text)})
+
     # 2. Injection/broken-data gate (deterministic, before scoring).
     #    Unquoted injection or broken data → quarantine. A phrase that
     #    is only QUOTED/reported (a newsletter's teaching example) →
@@ -518,6 +551,10 @@ def _process_item(ctx: RunContext, item: dict, topics: dict) -> None:
         # identical between preview and real runs.
         ctx.title_archives[thash] = ctx.title_archives.get(thash, 0) + 1
         if not ctx.dry_run:
+            # Record the note path actually used (a slug collision
+            # may have renamed it) so the watchdog's integrity check
+            # and the brief verify/read the right file.
+            prov["note_path"] = os.path.relpath(note_path, ctx.root)
             ctx.archive.record(item, "archive", rule_score,
                                provenance=prov)
             ctx.audit_pool.append((item, "archive", rule_score))
@@ -598,8 +635,41 @@ def _finish(ctx: RunContext, result: str) -> int:
     return 0 if result.startswith("SUCCESS") else 2
 
 
+def _emit_fetch_truncations(ctx: RunContext):
+    """Drain the scan layer's feed-truncation registry into the
+    trace: a fetched response past MAX_FEED_BYTES was cut, and the
+    run record must say so (the cut usually also fails that feed's
+    XML parse, which fails the run cleanly — see scan.py)."""
+    for url, seen in scan.pop_fetch_truncations().items():
+        ctx.trace.event(
+            "source_truncated", decision="truncated",
+            reason=f"feed response from {url} exceeded "
+                   f"{scan.MAX_FEED_BYTES} bytes (saw at least {seen}); "
+                   f"response truncated at the cap",
+            extra={"url": url, "cap": scan.MAX_FEED_BYTES,
+                   "bytes_seen": seen})
+
+
 def run(args) -> int:
+    """Take the single-instance lock, then run. A fresh lock held by
+    another run aborts this invocation with exit 4 BEFORE any write
+    (not even a trace file) and records nothing."""
     root = project_root()
+    lock = RunLock(root)
+    try:
+        lock.acquire()
+    except LockHeld as exc:
+        print(f"LitPatrol run aborted: {exc}. Another run is in "
+              f"progress on this data directory; nothing was "
+              f"recorded.", file=sys.stderr)
+        return 4
+    try:
+        return _run_locked(args, root)
+    finally:
+        lock.release()
+
+
+def _run_locked(args, root: str) -> int:
     ctx = RunContext(root, dry_run=args.dry_run)
     ctx.mode = ("trap-pack" if args.trap_pack else
                 "live" if args.live else "fixture")
@@ -615,12 +685,14 @@ def run(args) -> int:
     try:
         items = _collect_items(root, args)
     except Exception as exc:
+        _emit_fetch_truncations(ctx)
         ctx.trace.event("scan-failed", decision="failed",
                         reason=f"{type(exc).__name__}: {exc}")
         print(f"Scan failed: {exc}", file=sys.stderr)
         ctx.monitor.finish("FAILED — scan error", _review_size(ctx))
         ctx.close()
         return 2
+    _emit_fetch_truncations(ctx)
 
     topics = load_topics(os.path.join(root, "config", "topics.yaml"))
     ctx.monitor.step("processing", intake=len(items))
@@ -729,8 +801,12 @@ def run(args) -> int:
             notes: dict[str, str] = {}
             for entry in archived:
                 # First sentence of the note's abstract as "why it matters".
-                note_path = os.path.join(root, "library", "notes",
-                                         f"{slug_for({'id': entry['item_id'], 'title': entry['title_norm']})}.md")
+                recorded = (entry.get("provenance") or {}).get("note_path")
+                if recorded:
+                    note_path = os.path.join(root, recorded)
+                else:
+                    note_path = os.path.join(root, "library", "notes",
+                                             f"{slug_for({'id': entry['item_id'], 'title': entry['title_norm']})}.md")
                 if os.path.exists(note_path):
                     text = open(note_path, encoding="utf-8").read()
                     notes[entry["item_id"]] = _note_first_sentence(text)
@@ -826,6 +902,39 @@ def redrive(args) -> int:
     return 0
 
 
+def verify_traces(args) -> int:
+    """Verify the hash chain of every trace file in a directory
+    (default: <root>/traces). Legacy (pre-chaining) files are
+    reported as unchained, not failed. Exit 2 if any file is broken,
+    else 0."""
+    root = project_root()
+    traces_dir = args.dir or os.path.join(root, "traces")
+    if not os.path.isdir(traces_dir):
+        print(f"No traces directory at {traces_dir}.")
+        return 0
+    broken = 0
+    files = sorted(f for f in os.listdir(traces_dir)
+                   if f.endswith(".jsonl"))
+    if not files:
+        print(f"No trace files in {traces_dir}.")
+        return 0
+    for name in files:
+        result = verify_trace_file(os.path.join(traces_dir, name))
+        if result["status"] == "ok":
+            print(f"{name}: OK — {result['message']}")
+        elif result["status"] == "legacy":
+            print(f"{name}: LEGACY — {result['message']}")
+        else:
+            broken += 1
+            print(f"{name}: BROKEN — {result['message']}")
+    if broken:
+        print(f"{broken} trace file(s) failed verification.")
+        return 2
+    print(f"All {len(files)} trace file(s) verified "
+          f"(legacy files reported, not failed).")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="litpatrol",
                                      description="Autonomous literature patrol agent.")
@@ -846,6 +955,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Re-queue dead-lettered items for the next run.")
     redrive_p.add_argument("--item", metavar="ID",
                            help="Only this item (default: all of them).")
+    verify_p = sub.add_parser(
+        "verify-traces",
+        help="Verify the hash chain of the JSONL audit traces.")
+    verify_p.add_argument("dir", nargs="?", default=None,
+                          help="Traces directory (default: <root>/traces).")
     args = parser.parse_args(argv)
     if args.command == "run":
         code = run(args)
@@ -854,6 +968,8 @@ def main(argv: list[str] | None = None) -> int:
         return code
     if args.command == "redrive":
         return redrive(args)
+    if args.command == "verify-traces":
+        return verify_traces(args)
     return 2
 
 
