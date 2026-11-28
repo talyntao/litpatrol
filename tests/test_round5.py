@@ -33,7 +33,10 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
 def _trace_files(dest):
     traces = os.path.join(dest, "traces")
-    return sorted(f for f in os.listdir(traces) if f.endswith(".jsonl"))
+    # anchors.jsonl (round 7) lives in the same directory but is
+    # the anchor export, not a run trace.
+    return sorted(f for f in os.listdir(traces)
+                  if f.endswith(".jsonl") and f != "anchors.jsonl")
 
 
 def _read_events(dest, name):

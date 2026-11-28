@@ -217,7 +217,7 @@ class TestSizeCaps(unittest.TestCase):
         traces = os.path.join(root, "traces")
         steps, events = [], []
         for name in os.listdir(traces):
-            if name.endswith(".jsonl"):
+            if name.endswith(".jsonl") and name != "anchors.jsonl":
                 with open(os.path.join(traces, name)) as fh:
                     for line in fh:
                         rec = json.loads(line)

@@ -33,7 +33,7 @@ import uuid
 from . import (ACTIONS, MAX_ARCHIVED_PER_RUN, MAX_ITEMS_PER_RUN,
                MAX_ITEMS_PER_SOURCE_PER_RUN, MAX_ITEM_TEXT_CHARS,
                MAX_VERSIONS_PER_TITLE_PER_RUN)
-from . import advisor, quarantine, reviewqueue, scan, score
+from . import advisor, existence, quarantine, reviewqueue, scan, score
 from .archive import archive_item, slug_for, update_index
 from .brief import build_brief
 from .config import load_topics, load_yaml, project_root
@@ -42,7 +42,10 @@ from .dedupe import (COMBINED_DEAD_LETTER_RUNS, DEAD_LETTER_THRESHOLDS,
 from .monitor import Monitor, human_report
 from .runlock import LockHeld, RunLock
 from .scan import scan_arxiv, scan_documents, scan_fixture, scan_rss
-from .trace import TraceWriter, new_run_id, verify_trace_file
+from .trace import (TraceWriter, append_anchor, is_trace_filename,
+                    new_run_id, previous_trace, trace_head, utcnow_iso,
+                    verify_prev_run_link, verify_trace_file,
+                    verify_trace_links)
 from .watchdog import reconcile, verify_integrity
 
 
@@ -55,7 +58,14 @@ class RunContext:
         self.root = root
         self.dry_run = dry_run
         self.run_id = new_run_id()
-        self.trace = TraceWriter(os.path.join(root, "traces"), self.run_id)
+        # Cross-run anchoring (trace.py): the pointer this run's
+        # first record will carry to the previous trace file. It
+        # must be computed BEFORE TraceWriter creates this run's
+        # file (and excludes that name regardless).
+        traces_dir = os.path.join(root, "traces")
+        self.prev_run = previous_trace(
+            traces_dir, exclude=f"{self.run_id}.jsonl")
+        self.trace = TraceWriter(traces_dir, self.run_id)
         self.archive = Archive(os.path.join(root, "data", "litpatrol.db"),
                                read_only=dry_run)
         self.monitor = Monitor(root)
@@ -88,6 +98,16 @@ class RunContext:
         # Versions of one normalised title archived in THIS run
         # (title_hash -> count), for the per-title version cap.
         self.title_archives: dict[str, int] = {}
+        # Existence check (layer 1, opt-in): per-run registry
+        # cache, (registry, identifier) -> verdict. Consulted only
+        # when existence.enabled(); with the flag off nothing in
+        # the pipeline touches it.
+        self.existence_cache: dict = {}
+        # Arguments for the brief build, stashed by the brief block
+        # so _finish can rebuild the brief WITH the finished run's
+        # trace anchor in its header (the anchor only exists once
+        # the trace is closed).
+        self.brief_kwargs: dict | None = None
 
     def stop_path(self) -> str:
         return os.environ.get("LITPATROL_STOP_FILE",
@@ -282,6 +302,57 @@ def _note_failure(ctx: RunContext, item: dict, exc: Exception,
     return "review"
 
 
+def _existence_gate(ctx: RunContext, item: dict, prov: dict) -> str | None:
+    """Existence check (verification layer 1) for an archive
+    candidate. Called ONLY when existence.enabled() — with the
+    flag off the pipeline never reaches this function.
+
+    Returns a review reason when the archive must be held
+    (identifier not found / resolves to a different title / no
+    resolvable identifier), else None: "verified" lets the archive
+    proceed with the fact in the item's provenance, and
+    "unavailable" (network error, timeout, unparseable registry
+    reply) also lets it proceed — the check must never take the
+    pipeline down — with the gap recorded in provenance and trace.
+    Either way the outcome is written to the trace."""
+    outcome = existence.check_existence(item, cache=ctx.existence_cache)
+    status = outcome["status"]
+    if status == "verified":
+        prov["checks"].append(
+            f"existence: verified ({outcome['registry']})")
+        ctx.trace.event("existence-check", item["id"],
+                        decision="verified",
+                        reason=outcome["detail"], action="",
+                        title=item["title"], body=item.get("abstract", ""),
+                        extra={"existence_status": status,
+                               "registry": outcome["registry"],
+                               "identifier": outcome["identifier"]})
+        return None
+    if status == "unavailable":
+        prov["checks"].append("existence: unavailable (network)")
+        ctx.trace.event("existence-check", item["id"],
+                        decision="unavailable",
+                        reason=outcome["detail"], action="",
+                        title=item["title"], body=item.get("abstract", ""),
+                        extra={"existence_status": status,
+                               "registry": outcome["registry"],
+                               "identifier": outcome["identifier"]})
+        return None
+    reason = {"not-found": "existence check: identifier not found",
+              "title-mismatch": ("existence check: identifier resolves "
+                                 "to a different title"),
+              "unverifiable": ("existence check: unverifiable "
+                               "(no identifier)")}[status]
+    ctx.trace.event("existence-check", item["id"], decision="review",
+                    reason=f"{reason} — {outcome['detail']}",
+                    action="review", title=item["title"],
+                    body=item.get("abstract", ""),
+                    extra={"existence_status": status,
+                           "registry": outcome["registry"],
+                           "identifier": outcome["identifier"]})
+    return reason
+
+
 def _process_item(ctx: RunContext, item: dict, topics: dict) -> None:
     """One item through dedupe → quarantine → score → action."""
     ctx.intake += 1
@@ -464,6 +535,9 @@ def _process_item(ctx: RunContext, item: dict, topics: dict) -> None:
     # 4b. Archive gates: an archive verdict must also survive the
     #     date sanity check (future/absurd date → review) and the
     #     structured-data form check (each defect itemised → review).
+    #     With LITPATROL_VERIFY_EXISTENCE=1 it must also survive the
+    #     layer-1 existence check (existence.py): a fabricated or
+    #     misattributed identifier → review.
     #     Malformed-but-not-hostile data is a human's call, never an
     #     automatic archive and never a silent skip.
     if verdict == "archive":
@@ -472,6 +546,11 @@ def _process_item(ctx: RunContext, item: dict, topics: dict) -> None:
             gate_reason = quarantine.check_structured(item)
             if gate_reason is None:
                 prov["checks"].append("structured check: no defects found")
+        if gate_reason is None and existence.enabled():
+            # Layer-1 existence check (opt-in; with the flag off
+            # this branch is never entered and no network call of
+            # any kind is made).
+            gate_reason = _existence_gate(ctx, item, prov)
         if gate_reason is not None:
             verdict = "review"
             trace.event("archive-gate", item["id"], decision="review",
@@ -635,14 +714,31 @@ def _collect_items(root: str, args) -> list[dict]:
 def _finish(ctx: RunContext, result: str) -> int:
     duration = time.time() - ctx.started
     review_size = 0 if ctx.dry_run else _review_size(ctx)
-    if not ctx.dry_run:
-        ctx.monitor.finish(result, review_size)
-    print(human_report(ctx.run_id, ctx.counts, ctx.intake, result,
-                       review_size, duration, alert=ctx.trace_alert))
     ctx.trace.event("run-end", decision=result,
                     reason=f"intake={ctx.intake} counts={ctx.counts}",
                     extra={"duration_s": round(duration, 2)})
-    ctx.close()
+    ctx.trace.close()
+    if not ctx.dry_run:
+        # Anchor export (cross-run chaining, trace.py): with the
+        # trace closed, record this run's final chain head + line
+        # count in traces/anchors.jsonl, in status.json, and in the
+        # brief header (rebuilt from the stashed arguments), so a
+        # copy of any of them kept outside the traces directory can
+        # later prove this trace was not truncated or replaced.
+        info = trace_head(ctx.trace.path)
+        anchor = {"head": info["head"], "lines": info["lines"]}
+        append_anchor(os.path.join(ctx.root, "traces"),
+                      {"run_id": ctx.run_id,
+                       "trace_file": os.path.basename(ctx.trace.path),
+                       "head": anchor["head"],
+                       "lines": anchor["lines"],
+                       "finished_at": utcnow_iso()})
+        if ctx.brief_kwargs is not None:
+            build_brief(ctx.root, anchor=anchor, **ctx.brief_kwargs)
+        ctx.monitor.finish(result, review_size, anchor=anchor)
+    print(human_report(ctx.run_id, ctx.counts, ctx.intake, result,
+                       review_size, duration, alert=ctx.trace_alert))
+    ctx.archive.close()
     return 0 if result.startswith("SUCCESS") else 2
 
 
@@ -662,13 +758,18 @@ def _emit_fetch_truncations(ctx: RunContext):
 
 
 def _verify_previous_trace(ctx: RunContext) -> str | None:
-    """Verify the hash chain of the most recent PREVIOUS trace file.
+    """Verify the hash chain of the most recent PREVIOUS trace file,
+    and the cross-run link that file recorded to ITS predecessor.
 
     Round-5 fix: `verify-traces` used to run only when a human
     remembered to run it, so a quietly edited history could sit
     undetected for weeks. Now every run checks its predecessor at
     startup (the run lock is already held, and this run's own trace
-    file is excluded by name). A BROKEN chain records a loud
+    file is excluded by name). Round 7 adds the link check: a
+    per-file chain cannot see its own tail being cut, so each run
+    also verifies that the predecessor named in the previous
+    trace's `prev_run` pointer still ends where that pointer says
+    it ends. A BROKEN chain or link records a loud
     `trace_chain_broken` event in the new run's trace and returns a
     warning string the caller surfaces in the run report and the
     brief header — but the run CONTINUES: the evidence file is
@@ -679,7 +780,7 @@ def _verify_previous_trace(ctx: RunContext) -> str | None:
     traces_dir = os.path.join(ctx.root, "traces")
     try:
         names = [f for f in os.listdir(traces_dir)
-                 if f.endswith(".jsonl")]
+                 if is_trace_filename(f)]
     except OSError:
         return None
     own = os.path.basename(ctx.trace.path)
@@ -689,7 +790,8 @@ def _verify_previous_trace(ctx: RunContext) -> str | None:
     latest = max(previous,
                  key=lambda f: os.path.getmtime(
                      os.path.join(traces_dir, f)))
-    result = verify_trace_file(os.path.join(traces_dir, latest))
+    prev_path = os.path.join(traces_dir, latest)
+    result = verify_trace_file(prev_path)
     if result["status"] == "broken":
         warning = (f"previous trace {latest} FAILED hash-chain "
                    f"verification ({result['message']}) — the audit "
@@ -701,6 +803,23 @@ def _verify_previous_trace(ctx: RunContext) -> str | None:
                         extra={"file": latest,
                                "line": result["line"],
                                "lines": result["lines"]})
+        return warning
+    # Cross-run link (round 7): the previous trace's own `prev_run`
+    # pointer vouches for ITS predecessor — head, line count and
+    # chain. A predecessor that was truncated, replaced or edited
+    # after the previous run recorded it breaks the link even when
+    # the previous trace's own chain is intact.
+    link = verify_prev_run_link(prev_path, traces_dir)
+    if link["status"] == "broken":
+        warning = (f"previous trace {latest} FAILED cross-run link "
+                   f"verification ({link['message']}) — the audit "
+                   f"history may have been altered. The files were "
+                   f"left untouched and this run continues; "
+                   f"investigate before trusting that history.")
+        ctx.trace.event("trace_chain_broken", decision="warning",
+                        reason=warning,
+                        extra={"file": latest, "link": True,
+                               "prev_file": link["prev_file"]})
         return warning
     if result["status"] == "legacy":
         ctx.trace.event("trace-chain", decision="legacy",
@@ -743,8 +862,14 @@ def _run_locked(args, root: str) -> int:
         except Killed:
             pass  # the run itself surfaces the kill at its first write
     ctx.monitor.start(ctx.run_id)
-    ctx.trace.event("run-start", decision="running",
-                    extra={"mode": ctx.mode, "dry_run": args.dry_run})
+    start_extra = {"mode": ctx.mode, "dry_run": args.dry_run}
+    if ctx.prev_run is not None:
+        # Cross-run anchor: this run's first record names the
+        # previous trace and the exact end state it was observed
+        # in, so later truncation/replacement of that file breaks
+        # the link recorded here (see trace.verify_prev_run_link).
+        start_extra["prev_run"] = ctx.prev_run
+    ctx.trace.event("run-start", decision="running", extra=start_extra)
     ctx.trace_alert = _verify_previous_trace(ctx)
     if ctx.trace_alert:
         print(f"WARNING: {ctx.trace_alert}", file=sys.stderr)
@@ -877,13 +1002,15 @@ def _run_locked(args, root: str) -> int:
                     text = open(note_path, encoding="utf-8").read()
                     notes[entry["item_id"]] = _note_first_sentence(text)
             dlq = ctx.archive.dlq_stats()
-            build_brief(root, archived, notes,
-                        conflicts=ctx.archive.conflicts(),
-                        dlq={"depth": dlq["depth"],
-                             "oldest_age": reviewqueue.format_age(
-                                 dlq["oldest"])},
-                        queue=queue_stats,
-                        alert=ctx.trace_alert)
+            ctx.brief_kwargs = {
+                "archived": archived, "notes": notes,
+                "conflicts": ctx.archive.conflicts(),
+                "dlq": {"depth": dlq["depth"],
+                        "oldest_age": reviewqueue.format_age(
+                            dlq["oldest"])},
+                "queue": queue_stats,
+                "alert": ctx.trace_alert}
+            build_brief(root, **ctx.brief_kwargs)
         except Killed:
             ctx.trace.event("killed", decision="killed",
                             reason="STOP file present before brief/index write")
@@ -971,17 +1098,19 @@ def redrive(args) -> int:
 
 def verify_traces(args) -> int:
     """Verify the hash chain of every trace file in a directory
-    (default: <root>/traces). Legacy (pre-chaining) files are
-    reported as unchained, not failed. Exit 2 if any file is broken,
-    else 0."""
+    (default: <root>/traces), plus the cross-run `prev_run` links
+    between them (a per-file chain alone cannot see its own tail
+    being cut or the whole file being replaced). Legacy
+    (pre-chaining) files are reported as unchained, not failed.
+    Exit 2 if any file or link is broken, else 0."""
     root = project_root()
     traces_dir = args.dir or os.path.join(root, "traces")
     if not os.path.isdir(traces_dir):
         print(f"No traces directory at {traces_dir}.")
         return 0
-    broken = 0
+    broken_files: set[str] = set()
     files = sorted(f for f in os.listdir(traces_dir)
-                   if f.endswith(".jsonl"))
+                   if is_trace_filename(f))
     if not files:
         print(f"No trace files in {traces_dir}.")
         return 0
@@ -992,10 +1121,16 @@ def verify_traces(args) -> int:
         elif result["status"] == "legacy":
             print(f"{name}: LEGACY — {result['message']}")
         else:
-            broken += 1
+            broken_files.add(name)
             print(f"{name}: BROKEN — {result['message']}")
-    if broken:
-        print(f"{broken} trace file(s) failed verification.")
+    for link in verify_trace_links(traces_dir):
+        if link["status"] == "ok":
+            print(f"{link['file']}: LINK OK — {link['message']}")
+        else:
+            broken_files.add(link["file"])
+            print(f"{link['file']}: BROKEN LINK — {link['message']}")
+    if broken_files:
+        print(f"{len(broken_files)} trace file(s) failed verification.")
         return 2
     print(f"All {len(files)} trace file(s) verified "
           f"(legacy files reported, not failed).")
@@ -1047,7 +1182,7 @@ def _write_trap_results(args):
     root = project_root()
     traces_dir = os.path.join(root, "traces")
     latest = max((os.path.join(traces_dir, f) for f in os.listdir(traces_dir)
-                  if f.endswith(".jsonl")), key=os.path.getmtime)
+                  if is_trace_filename(f)), key=os.path.getmtime)
     import json
     outcomes: dict[str, str] = {}
     with open(latest, encoding="utf-8") as fh:

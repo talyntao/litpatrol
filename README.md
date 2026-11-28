@@ -113,9 +113,11 @@ touch STOP
 # next run processes them fresh.
 PYTHONPATH=src python -m litpatrol redrive
 
-# Verify the hash chain of the audit traces (each run also verifies
-# its predecessor's chain automatically at startup). Exits 2 if any
-# chain is broken; pre-chaining traces report as legacy, not failed.
+# Verify the hash chain of the audit traces and the cross-run
+# anchors between them (each run also verifies its predecessor's
+# chain and anchor link automatically at startup). Exits 2 if any
+# chain or link is broken; pre-chaining traces report as legacy,
+# not failed.
 PYTHONPATH=src python -m litpatrol verify-traces
 
 # Tests (stdlib unittest, no network)
@@ -128,10 +130,18 @@ PYTHONPATH=src python -m unittest discover -s tests
 - `config/topics.yaml` — topic keywords for rule scoring.
 - Environment variables — all optional: `LITPATROL_LLM_API_KEY`,
   `LITPATROL_LLM_BASE_URL` (OpenAI-compatible), `LITPATROL_LLM_MODEL`,
-  `LITPATROL_STOP_FILE`. LitPatrol reads these from the process
+  `LITPATROL_STOP_FILE`, `LITPATROL_VERIFY_EXISTENCE`.
+  LitPatrol reads these from the process
   environment (export them in your shell); `.env.example` lists them,
   but LitPatrol does not parse a `.env` file itself. **Never commit
   a key.**
+- `LITPATROL_VERIFY_EXISTENCE=1` (export it in your shell) turns on
+  the layer-1 existence check: an item that would otherwise be
+  archived must first resolve its arXiv ID or DOI against the
+  public registry, with a matching title — otherwise it goes to
+  the human queue. Registry outages never block an archive. Off by
+  default (the judge path runs offline); see SAFETY.md for exactly
+  what "existence" does and does not prove.
 
 ## Cost
 

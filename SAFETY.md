@@ -425,6 +425,64 @@ with tests (`tests/test_round5.py`):
    (downgrade-only power, canary discard, closed action set) are
    model-independent, and they are the actual claim.
 
+## Round-7 audit fixes 2026-11-28 (anchoring, existence layer 1)
+
+The seventh pass returned to two limitations earlier rounds had
+recorded as accepted — the trace chain's blind spot at a finished
+file's tail, and the absence of any existence check — and asked
+whether they were really unfixable. Both had a fixable layer
+(`tests/test_round7.py`):
+
+1. **Cross-run trace anchoring.** A per-file hash chain cannot
+   detect its own tail being truncated, or the whole file being
+   replaced with a freshly chained forgery: nothing outside the
+   file references its end. Now each run's first record carries a
+   `prev_run` pointer — the previous trace file's name, its chain
+   head (SHA-256 of its last line; for a legacy predecessor, the
+   SHA-256 of the whole file) and its line count — and each
+   finished run exports its own head + line count to
+   `traces/anchors.jsonl`, `status.json` and the brief header.
+   `verify-traces` checks every link in addition to every chain,
+   and the run-start watchdog check (round 5) now also verifies
+   the link its predecessor recorded. Truncating, replacing or
+   editing an earlier trace breaks the link its successor
+   recorded. Stated limits: the anchor is only as strong as its
+   most external copy — `anchors.jsonl` sits in the same directory
+   as the traces, so on its own it is a copy, not a vault; the
+   protection materialises once an anchor lives somewhere
+   append-only (the submitted git history serves this at judging
+   time; a live operator can commit or email the file after each
+   run). Anchoring proves a history was not altered AFTER the
+   anchor was exported; it cannot prove events were recorded
+   truthfully as they happened, and a run in progress has no
+   anchor yet.
+2. **Existence check, layer 1 (opt-in, default OFF).** With
+   `LITPATROL_VERIFY_EXISTENCE=1`, an item that would otherwise be
+   archived must first resolve its identifier — arXiv ID or DOI,
+   strictly validated before any request, the DOI
+   percent-encoded into the Crossref path — against the public
+   registry, and the registered title must match the claimed one
+   (normalised similarity ≥ 0.8). Not found, a different title, or
+   no resolvable identifier routes the item to the human queue;
+   a registry that cannot be reached never blocks the archive
+   (the gap is recorded in provenance and trace, the same
+   fail-open-to-the-rules philosophy as the advisor). Scope,
+   honestly: this is layer 1 and only layer 1. A verified result
+   proves a paper EXISTS under that identifier with roughly that
+   title — nothing about whether its contents are true, its data
+   sound or its claims honest. Layers 2–4 (internal consistency,
+   independent corroboration, expert replication) remain open,
+   and a fabrication that borrows a real paper's identifier and
+   title passes this layer untouched. The check is off by default
+   because the judge path runs offline; enabling it adds a
+   network dependency (5 s timeout, single attempt, per-run
+   cache) to live runs only. It was exercised live once, on
+   2026-11-28, against the real arXiv and Crossref endpoints:
+   three real arXiv IDs and one real DOI verified, a fabricated
+   arXiv ID and a fabricated DOI were both reported not found,
+   and a real ID paired with a wrong claimed title was reported
+   as a title mismatch.
+
 ## Failure modes we did NOT fix (honest)
 
 - **Content truthfulness is not checked and cannot be by form.**
@@ -432,6 +490,9 @@ with tests (`tests/test_round5.py`):
   column counts — never whether a paper's claims are true. A
   well-formed, on-topic, fabricated paper will be archived. There
   is no cheap deterministic remedy; treat the library as unvetted.
+  (The opt-in existence check in the round-7 section above is
+  layer 1 only: it can catch a fabricated *identifier*, never a
+  fabricated *result*.)
 - Injection screening is still pattern-based, and normalisation is
   an arms race: double encoding, images of text, and phrasings
   outside the pattern list will pass the screen. What bounds the

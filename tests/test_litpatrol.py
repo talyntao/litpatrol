@@ -269,7 +269,7 @@ class TestEndToEnd(unittest.TestCase):
             self.assertTrue(os.path.exists(
                 os.path.join(dest, "status.html")))
             traces = [f for f in os.listdir(os.path.join(dest, "traces"))
-                      if f.endswith(".jsonl")]
+                      if f.endswith(".jsonl") and f != "anchors.jsonl"]
             self.assertEqual(len(traces), 1)
 
             second = _run_cli(dest, "run", "--fixture")

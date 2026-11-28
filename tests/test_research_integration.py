@@ -167,7 +167,7 @@ class TestAuditLaneEndToEnd(unittest.TestCase):
             run = _run_cli(dest, "run", "--fixture")
             self.assertEqual(run.returncode, 0, run.stderr)
             traces = [f for f in os.listdir(os.path.join(dest, "traces"))
-                      if f.endswith(".jsonl")]
+                      if f.endswith(".jsonl") and f != "anchors.jsonl"]
             events = []
             with open(os.path.join(dest, "traces", traces[0]),
                       encoding="utf-8") as fh:

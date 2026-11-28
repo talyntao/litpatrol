@@ -44,6 +44,9 @@ class Monitor:
                            "counts": {"archive": 0, "skip": 0,
                                       "quarantine": 0, "review": 0},
                            "intake": 0, "last_result": "running"})
+        # A previous run's trace anchor must not linger into this
+        # run's status: it is replaced at finish() with this run's.
+        self.state.pop("trace_anchor", None)
         self._write()
 
     def step(self, name: str, **extra):
@@ -55,10 +58,18 @@ class Monitor:
         self.state["counts"][action] = self.state["counts"].get(action, 0) + 1
         self._write()
 
-    def finish(self, result: str, review_queue_size: int):
+    def finish(self, result: str, review_queue_size: int,
+               anchor: dict | None = None):
         self.state["step"] = "done"
         self.state["last_result"] = result
         self.state["review_queue_size"] = review_queue_size
+        if anchor is not None:
+            # The finished run's trace anchor (cross-run chaining,
+            # trace.py): the head + line count an external copy of
+            # the anchor record can be checked against.
+            self.state["trace_anchor"] = {
+                "file": f"{self.state['run_id']}.jsonl",
+                "head": anchor["head"], "lines": anchor["lines"]}
         self._write()
         self._write_html()
 

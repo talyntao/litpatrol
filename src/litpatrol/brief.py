@@ -15,6 +15,10 @@ Items whose normalised title collides with another kept item on a
 different date or version are flagged CONFLICTING; both are kept.
 The header reports the review queue's deferred lane and the
 dead-letter queue, so backlogs are visible instead of silent.
+On the post-finish build it also carries the finished run's trace
+anchor (head + line count of its hash-chained audit trace), so a
+copy of the brief kept outside the traces directory can later
+vouch for that trace's end state.
 """
 
 from __future__ import annotations
@@ -51,7 +55,8 @@ def build_brief(root: str, archived: list[dict], notes: dict[str, str],
                 conflicts: set[str] | None = None,
                 dlq: dict | None = None,
                 queue: dict | None = None,
-                alert: str | None = None) -> str:
+                alert: str | None = None,
+                anchor: dict | None = None) -> str:
     """archived: rows from Archive.archived_items(); notes: item_id -> the
     first line of the note's 'Why it matters' section (the abstract's
     first sentence, truncated). conflicts: item ids to flag as
@@ -59,7 +64,10 @@ def build_brief(root: str, archived: list[dict], notes: dict[str, str],
     queue. queue: review-queue stats {"shortlist", "deferred",
     "oldest_deferred_age"}. alert: a warning (e.g. a broken trace
     hash chain detected at run start) printed prominently in the
-    header, or None."""
+    header, or None. anchor: the finished run's trace anchor
+    {"head", "lines"} (cross-run chaining, trace.py), printed in
+    the header so a copy of the brief kept elsewhere can later
+    vouch for the trace; None on the pre-finish build."""
     conflicts = conflicts or set()
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     lines = [f"# Reading brief — week of {today}", "",
@@ -70,6 +78,12 @@ def build_brief(root: str, archived: list[dict], notes: dict[str, str],
              f"_{PROVENANCE_NOTE}_", ""]
     if alert:
         lines += [f"**⚠ Trace warning:** {alert}", ""]
+    if anchor is not None:
+        lines.append(
+            f"Trace anchor: {anchor['head'][:16]}… · "
+            f"{anchor['lines']} lines · full record in "
+            f"traces/anchors.jsonl")
+        lines.append("")
     if queue is not None:
         lines.append(
             f"**Review queue:** {queue.get('shortlist', 0)} in today's "
