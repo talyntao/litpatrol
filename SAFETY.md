@@ -100,6 +100,19 @@ fraudulent — and the closed action set bounds everything else.
   the round-4 fixes), every run verifies its predecessor's chain
   at startup (round-5 fixes), and `python -m litpatrol
   verify-traces` checks all of them on demand.
+- Two failure words are kept apart throughout this design,
+  because they have different fixes. **Undetected**: a check was
+  arranged, it looked, and it missed — a detector limit, improved
+  (never abolished) by better detectors. **Unauditable**: the
+  protocol never arranged for anything to look at that spot at
+  all — no detector, however strong, fixes it; only protocol
+  does. The tail of the very last trace and any trace file
+  sitting outside the anchor bookkeeping were unauditable, not
+  undetected: the last run has no successor to audit it, and
+  chain/link verification only ever examines files it finds.
+  Round 7c closes both by protocol — a `seal` closing pass for
+  the tail, and a coverage anti-join for the bookkeeping (see
+  the round-7c fixes below).
 - The review queue (`review.md`) and quarantine files
   (`quarantine/*.txt`) preserve the reason and the matched snippet
   for every item the agent refused to decide alone.
@@ -564,6 +577,58 @@ the text LitPatrol already holds — no network, no full text
   a gate — but at the current constants it is in practice
   decisive against archiving, and a flagged item's destination
   is the human queue, never quarantine.
+
+## Round-7c audit fixes 2026-11-28 (closing seal, coverage anti-join)
+
+The anchoring round left two structural blind spots that are
+protocol gaps, not detector gaps — places the audit schedule
+itself never arranged to look (`tests/test_round7c.py`):
+
+1. **Closing seal** (`python -m litpatrol seal [DIR]`). Every
+   verification in the system is successor-triggered: a run
+   audits its predecessor at startup, a `prev_run` link audits
+   the file before it. The LAST run has no successor, so its
+   tail would be audited only by habit, if someone happened to
+   run `verify-traces` later. The seal makes the closing check a
+   deliberate protocol step instead: it verifies every trace
+   file's chain, every cross-run link and the coverage check
+   below, prints a summary (sealed-at time, file and line
+   counts, ok/legacy counts, links ok, coverage problems, and
+   the global head — the newest trace's chain head), and writes
+   it all to `traces/SEAL.json`, on success and on failure alike
+   (the seal reports; it does not hide). Exit 0 only when
+   everything verifies and coverage is clean. What the seal
+   proves, stated precisely: the books were complete and
+   unaltered AT SEAL TIME, as far as the in-system evidence
+   goes. Its full force comes when SEAL.json and the traces are
+   committed somewhere append-only — the submitted git history
+   serves this at judging time. It does not and cannot prove
+   the runs were recorded honestly as they happened; a history
+   fabricated at write time seals just as cleanly.
+2. **Coverage anti-join** (`trace.coverage_check`, run by both
+   `verify-traces` and `seal`). Chain and link checks only ever
+   verify files they find. The anti-join reconciles the reverse
+   direction across three sets — trace files present, files
+   named in `traces/anchors.jsonl`, files named as some trace's
+   `prev_run` predecessor — and reports: **ORPHAN**, a present
+   trace that is neither anchored, nor named as a predecessor,
+   nor the newest trace (a self-consistent forged trace planted
+   in the directory is exactly this: its own chain verifies, and
+   only the coverage check notices that no bookkeeping ever
+   recorded it); and **MISSING**, an anchor or a `prev_run`
+   pointer naming a file that is no longer present. Either one
+   fails `verify-traces` with exit 2. Classified as expected,
+   not problems: dry-run traces, which export no anchor by
+   design and are recognised from their run-start record;
+   legacy traces, which predate anchoring and sit outside its
+   coverage (the standing "reported, not failed" treatment);
+   and the single newest trace, whose run may still be in
+   flight. That last exemption is a deliberate, bounded blind
+   spot — exactly one file wide: a forgery planted as the very
+   newest trace gets the benefit of the doubt until a successor
+   run records it as a predecessor or a seal is taken against
+   an external anchor. `SEAL.json` itself is excluded from every
+   trace listing, like `anchors.jsonl` before it.
 
 ## Failure modes we did NOT fix (honest)
 

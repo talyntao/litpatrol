@@ -5,6 +5,7 @@
     PYTHONPATH=src python -m litpatrol run --live
     PYTHONPATH=src python -m litpatrol redrive [--item ID]
     PYTHONPATH=src python -m litpatrol verify-traces [DIR]
+    PYTHONPATH=src python -m litpatrol seal [DIR]
 
 Exit codes: 0 = reconciled success · 2 = failed (scan error or watchdog
 mismatch; watermark NOT advanced) · 3 = killed by STOP file ·
@@ -35,7 +36,7 @@ from . import (ACTIONS, MAX_ARCHIVED_PER_RUN, MAX_ITEMS_PER_RUN,
                MAX_VERSIONS_PER_TITLE_PER_RUN)
 from . import (advisor, existence, quarantine, reviewqueue, scan, score,
                tortured)
-from .archive import archive_item, slug_for, update_index
+from .archive import _atomic_write, archive_item, slug_for, update_index
 from .brief import build_brief
 from .config import load_topics, load_yaml, project_root
 from .dedupe import (COMBINED_DEAD_LETTER_RUNS, DEAD_LETTER_THRESHOLDS,
@@ -43,8 +44,9 @@ from .dedupe import (COMBINED_DEAD_LETTER_RUNS, DEAD_LETTER_THRESHOLDS,
 from .monitor import Monitor, human_report
 from .runlock import LockHeld, RunLock
 from .scan import scan_arxiv, scan_documents, scan_fixture, scan_rss
-from .trace import (TraceWriter, append_anchor, is_trace_filename,
-                    new_run_id, previous_trace, trace_head, utcnow_iso,
+from .trace import (SEAL_FILENAME, TraceWriter, append_anchor,
+                    coverage_check, is_trace_filename, new_run_id,
+                    previous_trace, trace_head, utcnow_iso,
                     verify_prev_run_link, verify_trace_file,
                     verify_trace_links)
 from .watchdog import reconcile, verify_integrity
@@ -1142,13 +1144,36 @@ def redrive(args) -> int:
     return 0
 
 
+def _print_coverage(cov: dict) -> None:
+    """Print a coverage_check() result: problems first, then the
+    expected buckets (dry-run / legacy / pending-newest), so the
+    output distinguishes "not a problem" from "not looked at"."""
+    for problem in cov["problems"]:
+        print(f"COVERAGE {problem['kind']}: {problem['message']}")
+    if cov["dry_run_traces"]:
+        print(f"Coverage: {len(cov['dry_run_traces'])} dry-run "
+              f"trace(s) unanchored by design — expected, not a "
+              f"problem.")
+    if cov["legacy_traces"]:
+        print(f"Coverage: {len(cov['legacy_traces'])} legacy "
+              f"trace(s) predate anchoring and sit outside its "
+              f"coverage — reported, not a problem.")
+    if cov["pending_newest"]:
+        print(f"Coverage: newest trace {cov['pending_newest']} has "
+              f"no anchor yet (its run may be incomplete) — allowed.")
+
+
 def verify_traces(args) -> int:
     """Verify the hash chain of every trace file in a directory
     (default: <root>/traces), plus the cross-run `prev_run` links
     between them (a per-file chain alone cannot see its own tail
-    being cut or the whole file being replaced). Legacy
-    (pre-chaining) files are reported as unchained, not failed.
-    Exit 2 if any file or link is broken, else 0."""
+    being cut or the whole file being replaced), plus the coverage
+    anti-join (trace.coverage_check): a present trace that no
+    anchor and no successor accounts for (ORPHAN), or bookkeeping
+    naming a file that is gone (MISSING), fails verification too —
+    chains only ever check what they find. Legacy (pre-chaining)
+    files are reported as unchained, not failed. Exit 2 if any
+    file, link or coverage check fails, else 0."""
     root = project_root()
     traces_dir = args.dir or os.path.join(root, "traces")
     if not os.path.isdir(traces_dir):
@@ -1160,8 +1185,10 @@ def verify_traces(args) -> int:
     if not files:
         print(f"No trace files in {traces_dir}.")
         return 0
+    chain_status: dict[str, str] = {}
     for name in files:
         result = verify_trace_file(os.path.join(traces_dir, name))
+        chain_status[name] = result["status"]
         if result["status"] == "ok":
             print(f"{name}: OK — {result['message']}")
         elif result["status"] == "legacy":
@@ -1175,12 +1202,122 @@ def verify_traces(args) -> int:
         else:
             broken_files.add(link["file"])
             print(f"{link['file']}: BROKEN LINK — {link['message']}")
+    cov = coverage_check(traces_dir, chain_status=chain_status)
+    _print_coverage(cov)
     if broken_files:
         print(f"{len(broken_files)} trace file(s) failed verification.")
+    if cov["problems"]:
+        print(f"Coverage check failed: {len(cov['problems'])} "
+              f"problem(s) — the bookkeeping does not account for "
+              f"every trace present, or names traces that are gone.")
+    if broken_files or cov["problems"]:
         return 2
     print(f"All {len(files)} trace file(s) verified "
           f"(legacy files reported, not failed).")
     return 0
+
+
+def seal(args) -> int:
+    """Closing verification pass over a traces directory (default:
+    <root>/traces): every chain, every cross-run link, and the
+    coverage anti-join, written up in traces/SEAL.json.
+
+    Why a separate command: every verification above is triggered
+    by a successor — the next run audits its predecessor, a link
+    audits the file before it. The LAST run has no successor, so
+    its tail is verified only if the protocol schedules a closing
+    pass; without one it is not "undetected", it is unauditable.
+    The seal is that scheduled pass. It proves the books were
+    complete and unaltered AT SEAL TIME, as far as the in-system
+    evidence goes; its full force comes when SEAL.json and the
+    traces are committed somewhere append-only (the submitted git
+    history serves this at judging time). It cannot prove the runs
+    were recorded honestly as they happened. Exit 0 iff all chains
+    and links verify and coverage is clean (legacy files are
+    reported, not failures); exit 2 otherwise. SEAL.json is
+    written either way — the seal reports, it does not hide."""
+    import json
+    root = project_root()
+    traces_dir = args.dir or os.path.join(root, "traces")
+    if not os.path.isdir(traces_dir):
+        print(f"No traces directory at {traces_dir}.")
+        return 0
+    files = sorted(f for f in os.listdir(traces_dir)
+                   if is_trace_filename(f))
+    if not files:
+        print(f"No trace files in {traces_dir}.")
+        return 0
+    sealed_at = utcnow_iso()
+    chain_status: dict[str, str] = {}
+    broken_files: list[dict] = []
+    files_ok = files_legacy = total_lines = 0
+    for name in files:
+        result = verify_trace_file(os.path.join(traces_dir, name))
+        chain_status[name] = result["status"]
+        total_lines += result["lines"]
+        if result["status"] == "ok":
+            files_ok += 1
+            print(f"{name}: OK — {result['message']}")
+        elif result["status"] == "legacy":
+            files_legacy += 1
+            print(f"{name}: LEGACY — {result['message']}")
+        else:
+            broken_files.append({"file": name,
+                                 "message": result["message"]})
+            print(f"{name}: BROKEN — {result['message']}")
+    links = verify_trace_links(traces_dir)
+    links_ok = 0
+    broken_links: list[dict] = []
+    for link in links:
+        if link["status"] == "ok":
+            links_ok += 1
+            print(f"{link['file']}: LINK OK — {link['message']}")
+        else:
+            broken_links.append({"file": link["file"],
+                                 "message": link["message"]})
+            print(f"{link['file']}: BROKEN LINK — {link['message']}")
+    cov = coverage_check(traces_dir, chain_status=chain_status)
+    _print_coverage(cov)
+    newest = max(files, key=lambda f: (
+        os.path.getmtime(os.path.join(traces_dir, f)), f))
+    global_head = trace_head(os.path.join(traces_dir, newest))["head"]
+    clean = not broken_files and not broken_links and not cov["problems"]
+    doc = {
+        "sealed_at": sealed_at,
+        "trace_files": len(files),
+        "total_lines": total_lines,
+        "files_ok": files_ok,
+        "files_legacy": files_legacy,
+        "files_broken": broken_files,
+        "links_checked": len(links),
+        "links_ok": links_ok,
+        "links_broken": broken_links,
+        "coverage_problems": cov["problems"],
+        "dry_run_traces": cov["dry_run_traces"],
+        "legacy_traces_outside_coverage": cov["legacy_traces"],
+        "pending_newest": cov["pending_newest"],
+        "global_head": global_head,
+        "global_head_file": newest,
+        "verdict": "SEALED" if clean else "PROBLEMS FOUND",
+    }
+    seal_path = os.path.join(traces_dir, SEAL_FILENAME)
+    _atomic_write(seal_path,
+                  json.dumps(doc, indent=2, ensure_ascii=False) + "\n")
+    print(f"Sealed at: {sealed_at}")
+    print(f"Trace files: {len(files)} "
+          f"(ok {files_ok} · legacy {files_legacy} · "
+          f"broken {len(broken_files)})")
+    print(f"Total lines: {total_lines}")
+    print(f"Links ok: {links_ok} of {len(links)}")
+    if cov["problems"]:
+        print(f"Coverage problems: {len(cov['problems'])}")
+        for problem in cov["problems"]:
+            print(f"  - {problem['kind']}: {problem['message']}")
+    else:
+        print("Coverage problems: none")
+    print(f"Global head: {global_head} (newest trace: {newest})")
+    print(f"Verdict: {doc['verdict']} — full record in {seal_path}")
+    return 0 if clean else 2
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1208,6 +1345,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Verify the hash chain of the JSONL audit traces.")
     verify_p.add_argument("dir", nargs="?", default=None,
                           help="Traces directory (default: <root>/traces).")
+    seal_p = sub.add_parser(
+        "seal",
+        help="Closing verification pass: verify every chain, link "
+             "and coverage, and write traces/SEAL.json.")
+    seal_p.add_argument("dir", nargs="?", default=None,
+                        help="Traces directory (default: <root>/traces).")
     args = parser.parse_args(argv)
     if args.command == "run":
         code = run(args)
@@ -1218,6 +1361,8 @@ def main(argv: list[str] | None = None) -> int:
         return redrive(args)
     if args.command == "verify-traces":
         return verify_traces(args)
+    if args.command == "seal":
+        return seal(args)
     return 2
 
 
