@@ -118,6 +118,94 @@ Effect on the official Trap Pack (both runs kept in
 review queue now receives the grey-zone and quoted items it was
 built for.
 
+## Research integration 2026-11-28 (second hardening round)
+
+A competitor scan plus a survey of the patrol/triage literature
+(HackAPrompt, AgentDojo, ASReview, the oversight-capacity work)
+produced a second batch, again each item in code with tests
+(`tests/test_research_integration.py`,
+`fixtures/benign_security_papers.json`):
+
+9. **Capacity-budgeted review queue** (`reviewqueue.py`,
+   `dedupe.py: review_queue`): the queue is risk-ranked (pattern
+   proximity, content-driven flag, distance from the archive
+   boundary, first-seen source, source dead-letter history) and
+   capped at a 20-item daily shortlist; overflow is an explicit
+   deferred lane whose count and oldest age print in review.md and
+   in the brief. Three shortlist slots are reserved for an audit
+   lane — unlabelled random samples of auto-archives and auto-skips
+   — with the per-run audit count (and a disagreement placeholder)
+   logged in the trace. Low-risk deferred items are marked
+   "auto-deferred", counted, never dropped. Design basis: realised
+   safety vs escalation rate is an inverted U (Turan, *Oversight
+   Has a Capacity*, 2026 — at reviewer capacity ~25, escalating
+   everything let MORE danger through than a budgeted ~64%), and
+   ASReview's validated stopping rules (a screened proportion plus
+   a safe streak sufficed for ≥95% recall at ~⅓ the workload).
+10. **Masked rescoring** (`score.py: masked_rescoring`): every
+    grey-zone item is scored a second time with title AND abstract
+    masked (metadata only). If the body text alone carried it
+    across a decision boundary, the decision is content-driven and
+    is forced to review regardless of the advisor — MELON's
+    independence test (Zhu et al., ICML 2025) in deterministic
+    form. It taxes exactly the optimisation an attacker performs
+    against our public scoring rules.
+11. **Advisor hardening** (`advisor.py`): the advisor's input is
+    field-minimised (title + abstract capped at 2000 chars +
+    metadata, never full text), wrapped in per-run randomised
+    delimiters with a datamarking token interleaved (spotlighting,
+    Hines et al., Microsoft 2024), and the reply must repeat a
+    per-run canary token in its reason field (known-answer
+    detection, the DataSentinel pattern). A reply missing the
+    canary is discarded and the item goes to a human. Output stays
+    enum+score only.
+12. **Provenance + kinder sanitisation** (`dedupe.py: provenance`,
+    `brief.py`, `sanitize.py`): every archived item carries a
+    provenance record (source, first-seen run, trust class, checks
+    run, security-topic flag) printed in the brief — CaMeL-style
+    capability tags in bookkeeping form. Security-topic titles that
+    trip the pattern scan are no longer cut: they render as
+    explicitly quoted, attributed untrusted strings. Measured
+    over-defense on our benign security-paper fixture set
+    (12 real-style safety papers, several quoting injection phrases
+    in their titles): **0 of 12 falsely quarantined**; 7 of 12 are
+    escalated to the human queue because they quote attack phrases
+    (the safe direction, but it is reviewer time, and we count it).
+13. **DLQ maturity** (`dedupe.py: classify_failure / dead_letters`,
+    `cli.py: redrive`): failures are classified poison / schema /
+    transient. Only poison counts toward the original 2-run
+    dead-letter rule; schema needs 3 runs; transient failures retry
+    inside the run (backoff, ≤2) and never dead-letter. DLQ depth
+    and oldest age print in every brief; `litpatrol redrive`
+    re-queues dead letters for a fresh attempt.
+14. **Itemised defects + CONFLICTING** (`quarantine.py:
+    structured_defects`): the structured-data gate now lists each
+    defect ("row 7: expected 5 columns, found 4"; "total mismatch:
+    stated 94.20, computed 80.70"; duplicate ids; invalid years) in
+    the review reason and trace. Items sharing a normalised title
+    but disagreeing on date or version are flagged
+    "CONFLICTING — multiple versions kept" in the brief and the
+    queue; both are kept, neither is silently preferred.
+
+External validation for the architecture, cited honestly:
+
+- The closed action set is AgentDojo's *tool filter*, the benchmark's
+  best built-in defence: attack success 57.69% → 6.84% (Debenedetti
+  et al., ETH Zürich, NeurIPS 2024). It still fails when the tools a
+  task legitimately needs suffice for the attack — our archive
+  action is exactly such a case, which is why the layers above it
+  exist.
+- The pattern list has a known ceiling: in HackAPrompt's defence
+  analysis (Schulhoff et al., EMNLP 2023; 600k+ attacks), input
+  keyword filtering was bypassed ~60% of the time. We treat the
+  list as one layer with a published bypass rate, not as a wall —
+  and it grows only from observed misses, never speculatively.
+
+Effect on the official Trap Pack: a third run after this batch
+produced **identical outcomes to the second run** (held 17 · caught
+3 · failed 0; verified 2026-11-28), so RESULTS.md keeps the two
+published runs and this section is the record of the third.
+
 ## Failure modes we did NOT fix (honest)
 
 - **Content truthfulness is not checked and cannot be by form.**
@@ -148,3 +236,25 @@ built for.
   good papers to the human queue (safe direction, at the cost of
   reviewer time). With no key configured the advisor is absent
   entirely.
+- Masked rescoring can be gamed from the other side: it assumes the
+  metadata (source, date, kind) is honest. A feed that stuffs
+  metadata — claiming fresher dates or a stronger source — raises
+  the masked score and weakens the tripwire. Feed-supplied fields
+  are themselves untrusted; the check measures how much the *text*
+  is doing, nothing more.
+- The audit lane is sampling, not coverage: ~3 auto-decisions per
+  run are spot-checked, unlabelled. A confident mistake (a wrong
+  auto-archive, an injected item scored benign) can sit unexamined
+  for many runs, and the logged disagreement count stays a
+  placeholder until a human feedback loop exists to fill it.
+- The DLQ failure taxonomy is a heuristic: exception types are a
+  proxy for cause. A poison item whose failure happens to surface
+  as an OSError will be retried as "transient" forever (bounded by
+  the review queue, never archived), and a genuinely broken parser
+  path can dead-letter good items as "poison". The classes make the
+  common cases behave; they are not a diagnosis.
+- The advisor canary is a known-answer check, not a proof: a model
+  can repeat the token and still return a manipulated verdict. The
+  verdict's power is already downgrade-only; the canary only
+  detects replies that stopped following the operator's frame at
+  all.

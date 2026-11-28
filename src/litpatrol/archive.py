@@ -43,11 +43,14 @@ def note_text(item: dict, score: int, detail: dict, advisor: dict | None) -> str
         first_sentence += "."
     # The heading uses the sanitised title: a title is untrusted data
     # and must not inject instructions into our own library surface.
+    # Security-topic titles that quote attack phrases are preserved
+    # as explicitly quoted untrusted strings instead of being cut.
     # The abstract is reproduced ONLY as a labelled untrusted quote.
+    security_topic = any("safety" in t for t in detail["topics_matched"])
     quoted_abstract = "\n".join(
         f"> {line}" if line.strip() else ">"
         for line in abstract.splitlines()) or "> (empty)"
-    return f"""# {sanitize_title(item['title'])}
+    return f"""# {sanitize_title(item['title'], security_topic=security_topic)}
 
 - **ID:** {item['id']}
 - **Authors:** {authors}

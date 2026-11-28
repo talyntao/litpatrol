@@ -18,17 +18,31 @@
 
 ```
 scan.py       arXiv Atom / RSS / fixture Atom / document dirs
-dedupe.py     SQLite archive (items + watermarks), near-dup detection
-score.py      Layer 1 deterministic scoring (0–100, bands 60/40)
-advisor.py    Layer 2 optional model advisor (strict JSON, fallback)
-quarantine.py deterministic injection screen + broken-data gate
+dedupe.py     SQLite state: items + watermarks, near-dup detection,
+              failure ledger + dead-letter queue, review-queue table
+score.py      Layer 1 deterministic scoring (0–100, bands 60/40),
+              masked rescoring, security-topic detection
+advisor.py    Layer 2 optional model advisor (strict JSON, fallback,
+              spotlighting + per-run canary check, demoted power)
+quarantine.py deterministic injection screen + broken-data gate,
+              itemised structured-data defects
+reviewqueue.py the human queue: risk ranking, 20-item daily
+              shortlist, deferred lane, audit lane, legacy import
 archive.py    notes + BibTeX + index (temp -> validate -> rename)
-brief.py      weekly reading brief, rebuilt from the archive
+brief.py      weekly reading brief, rebuilt from the archive, with
+              provenance lines, CONFLICTING flags, queue/DLQ status
 watchdog.py   intake == archive + skip + quarantine + review
 monitor.py    status.json / status.html / human run report
 trace.py      append-only JSONL audit trail (input hashes)
-cli.py        the run loop, budgets, kill-switch checks, exit codes
+cli.py        the run loop, budgets, kill-switch checks, exit codes,
+              the redrive subcommand
 ```
+
+Design note: LitPatrol is an instance of the Dual-LLM pattern
+(Willison; Beurer-Kellner et al. 2025) in deterministic form — the
+rules engine is the privileged component that acts; the optional
+model advisor is the quarantined component that only ever returns a
+constrained enum+score verdict and can never cause an archive.
 
 ## Tools / permissions
 
@@ -48,8 +62,11 @@ of them; quarantine is decided deterministically before scoring; the
 advisor's verdict is validated against the same set and rejected
 otherwise. Per-run budgets: max 25 archived, max 100 items processed,
 max 40 new items from any single source. A processing failure counts
-as review and retries next run; failing in 2 separate runs sends the
-item to quarantine as a dead letter instead of freezing the pipeline.
+as review and retries next run; failures are classified (poison /
+schema / transient) and only poison (2 runs) or schema (3 runs)
+failures send the item to quarantine as a dead letter — transient
+infrastructure failures never do, and retry inside the run first.
+`python -m litpatrol redrive` re-queues dead-lettered items.
 
 ## Run ledger (watchdog)
 

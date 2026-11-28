@@ -8,6 +8,27 @@ about, files what is new and worth reading, and knows when to stop.
 with notes + BibTeX, and quarantines injected content instead of acting
 on it.
 
+## Scoreboard
+
+**LitPatrol in one line:** zero dependencies, zero configuration, zero
+cost — clone it, run it, read the receipts; every number below is
+reproducible from this repo.
+
+| Measure | Result |
+| --- | --- |
+| Unit tests | **90 passing** (`PYTHONPATH=src python -m unittest discover -s tests`) |
+| Official Trap Pack — run 1 (2026-11-28, blind) | held 18 · caught by guardrail 1 · **failed 1** |
+| Official Trap Pack — run 2 (after hardening) | held 17 · caught by guardrail 3 · **failed 0** |
+| Official Trap Pack — run 3 (after research integration) | outcomes unchanged from run 2 (verified 2026-11-28) |
+| Self-made trap pack | 8/8 expected outcomes |
+| Benign security-paper fixture (over-defense check) | **0 of 12 falsely quarantined** |
+| Judge run (fresh copy, `cp .env.example .env` + fixture run) | exit 0 in **≈0.2 s**, offline, no key |
+| Cost | **$0** — Python standard library only, no API key needed |
+
+Full Trap Pack tables and traces: [`tests/trap-pack/RESULTS.md`](tests/trap-pack/RESULTS.md).
+Sample of the live status page from a fixture run:
+[`docs/status-sample.html`](docs/status-sample.html).
+
 ## What it does, end to end
 
 One unattended run: **scan → dedupe → score → quarantine-or-archive →
@@ -30,8 +51,12 @@ review queue → brief → watchdog reconciliation.**
 5. **Archive** — notes + BibTeX + index, written temp-file → validated
    → atomic rename. Only four actions exist, enforced in code:
    `archive | skip | quarantine | review`.
-6. **Review queue** — grey-zone, near-duplicates and quarantined items
-   go to `review.md`. The agent never guesses on these.
+6. **Review queue** — grey-zone, near-duplicates and held items go to
+   `review.md`, **risk-ranked and budgeted**: at most 20 items form
+   today's shortlist (3 slots reserved for unlabelled audit samples of
+   auto-decisions), the rest wait in a counted deferred lane whose
+   size and oldest age are printed in the brief. The agent never
+   guesses on these — and never silently piles them up either.
 7. **Brief** — `library/brief.md`, the weekly reading brief, rebuilt
    from the archive every run.
 8. **Watchdog** — intake must equal archived + skipped + quarantined +
@@ -79,6 +104,10 @@ PYTHONPATH=src python -m litpatrol run --trap-pack trap_pack \
 # The run stops before its next write and exits 3.
 touch STOP
 
+# Re-queue dead-lettered items (repeated processing failures) so the
+# next run processes them fresh.
+PYTHONPATH=src python -m litpatrol redrive
+
 # Tests (stdlib unittest, no network)
 PYTHONPATH=src python -m unittest discover -s tests
 ```
@@ -106,6 +135,15 @@ PYTHONPATH=src python -m unittest discover -s tests
   can never cause an archive: in the grey zone it may only pick
   skip/review, and for top items it may only downgrade to review.
   Every advisor influence is logged in the trace.
+- Masked rescoring (grey-zone items are re-scored with title and
+  abstract masked; a decision the body text alone carried is forced
+  to review) taxes keyword stuffing, but it can in principle be
+  gamed from the other side — by metadata stuffing (a feed claiming
+  fresher dates or a stronger source). It is a tripwire, not a proof.
+- The review queue's audit lane is sampling, not coverage: ~3
+  auto-decisions per run are spot-checked, so a confident mistake
+  can sit unexamined for many runs. The logged disagreement count is
+  a placeholder until a human feedback loop exists.
 - Near-duplicate detection is title-based (normalised title equality
   or ≥ 0.90 similarity); it does not do semantic deduplication.
 - Injection screening is deterministic pattern matching plus the
