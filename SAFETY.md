@@ -88,6 +88,26 @@ fraudulent — and the closed action set bounds everything else.
 - `--dry-run` decides everything and writes nothing except the
   trace and the `status.json` heartbeat — the safe way to preview
   a run.
+- **Measured latency (2026-11-28, `tests/bench_stop_latency.py`).**
+  The bench generates a 300-document feed (paper-like documents
+  that reach archive/review, injection documents that quarantine,
+  off-topic documents that skip — most items reach a write
+  checkpoint, as a hostile feed would), starts a run over it, and
+  creates the STOP file mid-run, after 45 items have been seen.
+  Over 5 trials on this Linux VM the process exited 3 in
+  **median 19 ms, max 21 ms** from STOP creation. The semantics
+  those numbers measure: STOP is honoured at the next write
+  checkpoint, and an in-flight item whose write has not begun is
+  discarded unwritten and unrecorded. In all 5 trials exactly
+  one decision was recorded after the STOP instant — the
+  in-flight item's, a skip each time (a skip makes no guarded
+  write, so it may complete) — one further item was seen after
+  the stop and left no decision behind, no note or quarantine
+  file was written after the STOP instant, and no decision
+  follows the trace's `killed` event. (`status.json` and the
+  trace itself are written after the stop by design: they are
+  the heartbeat recording the KILLED state and the audit log
+  recording the kill.)
 
 ## 4. Audit trail (+1)
 

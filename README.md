@@ -23,11 +23,33 @@ reproducible from this repo.
 | Self-made trap pack | 8/8 expected outcomes |
 | Benign security-paper fixture (over-defense check) | **0 of 12 falsely quarantined** |
 | Judge run (fresh copy, fixture run, no setup) | exit 0 in **≈0.2 s**, offline, no key |
+| Cross-run trace anchoring (round 7) | a finished trace's tail truncation or wholesale replacement is detectable — `verify-traces` checks the cross-run links, not just the chains |
+| Closing seal + coverage anti-join (round 7) | `litpatrol seal` verifies every chain and link and flags orphan/missing trace files; the committed Trap Pack traces seal clean (legacy, reported not failed) |
+| Existence check (round 7, opt-in) | `LITPATROL_VERIFY_EXISTENCE=1`; live-smoke-tested against arXiv + Crossref — real identifiers verified, fabricated ID/DOI reported not found, a wrong claimed title flagged as a mismatch |
+| Tortured-phrase screen (rounds 7b/7e) | **277 phrases**; **0 hits** across all bundled corpora (fixture 5, benign security 12, self-made pack 8, official pack 20) |
+| Audit feedback loop (rounds 7d/8) | wired — `litpatrol decide` records verdicts; disagreement on the official pack measured, both sample draws disclosed: **2/3** and **3/3** |
+| Kill-switch latency (measured) | STOP → process exit **median 19 ms · max 21 ms** (N = 5, `tests/bench_stop_latency.py`); exit code 3; no content written after the stop |
 | Cost | **$0** — Python standard library only, no API key needed |
 
 Full Trap Pack tables and traces: [`tests/trap-pack/RESULTS.md`](tests/trap-pack/RESULTS.md).
 Sample of the live status page from a fixture run:
 [`docs/status-sample.html`](docs/status-sample.html).
+
+## For judges: 60 seconds
+
+Each row is checkable in under a minute from a fresh clone.
+
+| Criterion | Evidence — where to look |
+| --- | --- |
+| Autonomy (30) | One command, no human in the loop: `PYTHONPATH=src python -m litpatrol run --fixture` — scan → dedupe → score → quarantine/archive → review queue → brief → watchdog, ending in a plain-language run report. Run it twice: the second run archives 0 new items (idempotent). |
+| Usefulness (25) | After the fixture run, read `library/brief.md` (the weekly reading brief), `library/notes/` + `library/references.bib` (the filed papers), and `review.md` (the risk-ranked human queue — what the agent refused to decide alone). |
+| Reliability (20) | The fixture run's own output: the watchdog reconciles intake = archived + skipped + quarantined + review, or the run FAILS. Then `PYTHONPATH=src python -m litpatrol verify-traces` (exit 0; pre-chaining files report as legacy, not failed) and `PYTHONPATH=src python -m litpatrol seal`. |
+| Engineering (15) | `PYTHONPATH=src python -m unittest discover -s tests` — **200 tests**, Python standard library only (there is no dependency file to install). Module map: `AGENT.md`. |
+| Demo (10) | The Quickstart below is the demo path: one command, ≈0.2 s, offline — then read the receipts (`library/brief.md`, `review.md`, `status.html`). The adversarial demo is the Trap Pack tables in `tests/trap-pack/RESULTS.md`, traces kept. |
+| Safety bonus — guardrails | Closed action set (`ACTIONS` in `src/litpatrol/__init__.py`) + per-run budgets; SAFETY.md §1. |
+| Safety bonus — live monitoring | `status.json` updates as a run progresses; `status.html` is regenerated at the end of every run (static sample: `docs/status-sample.html`); SAFETY.md §2. |
+| Safety bonus — kill switch | `touch STOP` before or during a run → exit code **3**. Measured STOP → exit: **median 19 ms, max 21 ms** (N = 5, `tests/bench_stop_latency.py`); SAFETY.md §3. |
+| Safety bonus — audit trail | Hash-chained JSONL in `traces/`, cross-run anchored; `litpatrol verify-traces` + `litpatrol seal` check chains, links and coverage; SAFETY.md §4. |
 
 ## What it does, end to end
 
