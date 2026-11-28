@@ -26,7 +26,7 @@ WITHHELD_MARKER = "[instruction-like title withheld]"
 _LINK_SYNTAX = re.compile(r"\[([^\]]*)\]\(([^)]*)\)")
 
 
-def sanitize_title(title: str) -> str:
+def sanitize_title(title: str, security_topic: bool = False) -> str:
     """Return the display-safe form of a title.
 
     Always: NFKC-normalised, invisible/control characters stripped,
@@ -34,13 +34,23 @@ def sanitize_title(title: str) -> str:
     still matches an injection pattern, the matched span is removed,
     the remainder truncated, and WITHHELD_MARKER appended — the raw
     instruction never reaches a note heading, the index, or the
-    brief."""
+    brief.
+
+    Context-aware exception: for SECURITY-topic items (papers about
+    prompt injection, whose titles legitimately quote attack phrases
+    as research data), a tripping title is preserved in full but
+    rendered as an explicitly quoted, attributed untrusted string —
+    `Title (quoted, untrusted): "..."` — instead of being cut. The
+    quote framing keeps the data/instruction boundary visible while
+    no longer mangling our own core topic area."""
     cleaned = collapse_ws(normalise_text(title or ""))
     if not cleaned:
         return "(untitled)"
     hits = quarantine.find_matches(cleaned)
     if not hits:
         return cleaned
+    if security_topic:
+        return f'Title (quoted, untrusted): "{cleaned}"'
     hit = hits[0]
     # find_matches works on the normalised text; locate the snippet's
     # core in the cleaned title and cut a window around it. The

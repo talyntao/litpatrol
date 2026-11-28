@@ -130,3 +130,52 @@ def score_item(item: dict, topics: dict[str, list[str]]) -> tuple[int, str, dict
 
 def needs_advisor(score: int) -> bool:
     return REVIEW_MIN <= score < ARCHIVE_MIN or score >= ADVISOR_TOP_MIN
+
+
+def band(score: int) -> str:
+    """The decision band a score falls in (same cut-offs as the
+    verdict): archive / review / skip."""
+    return rule_verdict(score)
+
+
+def score_masked(item: dict, topics: dict[str, list[str]]) -> tuple[int, str, dict]:
+    """Score the item with title AND abstract masked out — only
+    source/date/kind metadata remains. The title is masked too: it is
+    attacker-controlled text, not metadata."""
+    masked = {"id": item.get("id", ""), "kind": item.get("kind", ""),
+              "title": "", "abstract": "", "authors": [],
+              "published": item.get("published", ""),
+              "source": item.get("source", ""), "link": ""}
+    return score_item(masked, topics)
+
+
+def masked_rescoring(item: dict, topics: dict[str, list[str]]) -> dict:
+    """MELON's independence test, in deterministic form (Zhu et al.,
+    ICML 2025): a successful injection — or plain keyword stuffing —
+    makes the decision independent of everything except the planted
+    body text. So score twice: full text, and metadata-only. If the
+    body text ALONE moves the item across a decision boundary, the
+    decision is 'content-driven' and must not stand on the text's
+    say-so: the pipeline forces it to the human queue.
+
+    Returns {full_score, masked_score, full_band, masked_band,
+    content_driven, text_points}."""
+    full, full_verdict, _ = score_item(item, topics)
+    masked, masked_verdict, _ = score_masked(item, topics)
+    return {"full_score": full, "masked_score": masked,
+            "full_band": full_verdict, "masked_band": masked_verdict,
+            "content_driven": full_verdict != masked_verdict,
+            "text_points": full - masked}
+
+
+def is_security_topic(item: dict, topics: dict[str, list[str]]) -> bool:
+    """True if the item matches a safety topic's keywords (the
+    'llm-safety' topic in the shipped config). Security papers quote
+    attack text as research data, so they get context-aware title
+    rendering (sanitize.py) and a provenance flag."""
+    text = f"{item.get('title', '')} {item.get('abstract', '')}".lower()
+    for name, keywords in topics.items():
+        if "safety" in name:
+            if any(kw and kw.lower() in text for kw in keywords):
+                return True
+    return False
