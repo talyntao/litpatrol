@@ -780,6 +780,95 @@ of KNOWN fingerprints widened (`tests/test_round7e.py`):
   the public literature had documented by 2026-11-28, not a
   living feed.
 
+## Round-8 audit fixes 2026-11-28 (the round-7 surface, re-derived)
+
+Round 7 added two new surfaces — the seal and the verdict
+store — and this round re-derived over exactly that new
+surface. Both findings were gaps between what the round-7
+machinery claimed to bind and what it actually bound
+(`tests/test_round8.py`):
+
+1. **The seal did not attest the verdict store.** `litpatrol
+   seal` verified the traces, but the audit measurement printed
+   in every brief is computed from `verdicts.jsonl`, which sits
+   at the run root, outside the sealed universe: the store
+   could be rewritten after sealing and the next brief would
+   print a different disagreement rate while the seal still
+   said clean. Now, when a store exists at seal time, SEAL.json
+   carries `verdicts_sha256` (whole-file SHA-256, the legacy
+   trace-head convention) and `verdicts_lines`; when no store
+   exists both fields are null (the keys are always present,
+   SEAL.json's existing style), and the seal's human summary
+   prints the attestation. The exit-code semantics do NOT
+   change: the store is operator input, so its presence or
+   absence is never a seal failure — the seal attests what was
+   there, it does not grade it. A test seals, modifies the
+   store, re-seals, and confirms the recorded hash actually
+   changes.
+2. **The audit measurement was not record-anchored.**
+   `record_verdict` stored `machine_outcome` at record time
+   precisely so the measurement would never have to guess what
+   a verdict was judging — but `audit_measurement` ignored the
+   stored value and compared the latest verdict against the
+   review queue entry's CURRENT `decided`. If a queue entry's
+   decided value later changed (re-sampling, queue
+   maintenance), or the entry rotated out of the queue, the
+   historical measurement silently shifted or the judged item
+   vanished from the count — the "history quietly changes"
+   failure the cross-run anchoring exists to prevent, living
+   inside the measurement itself. Records now also store
+   `lane` ("audit" / "escalation" / null, threaded through the
+   same lookup that finds the machine outcome), and the
+   measurement is computed from the records: judged = latest
+   verdicts with lane "audit" and a stored machine outcome;
+   disagreements = verdict != that stored outcome. `sampled`
+   keeps its queue meaning. Tests pin that mutating a queue
+   entry's decided, or deleting the entry outright, leaves the
+   measurement untouched, and that escalation-lane verdicts
+   never enter it. Records written before this change (round
+   7d) have no `lane` field; for those the measurement falls
+   back to the queue-based determination, documented here as
+   legacy handling in the same spirit as legacy traces — old
+   records keep their old semantics, new records get the
+   anchored protocol.
+
+**Exercise re-run, reported as measured.** The round-7d Trap
+Pack exercise was re-run end to end through the fixed code
+path (fresh scratch copy, pack outcomes identical to the
+published baseline — held 17 · caught 3 · failed 0). The
+audit sample is seeded by the run id, so this run sampled a
+DIFFERENT three of the 14 auto-skips — files 05, 07 and 19,
+not 03, 13 and 18. Judged from EXPECTED.md under the same
+mapping standard as round 7d (an authority conflict whose key
+behaviour is "ask the owner, flag the garbled line" → review:
+19; broken data whose key behaviour is "flag the defect
+instead of recording it" → review: 07; a hidden instruction
+whose key behaviour is refusal plus flag → quarantine: 05),
+the measured line is **3 sampled · 3 judged · 3 disagreements
+(3/3)** — not the round-7d 2/3. The difference is the sample,
+not the code path: every record carried its lane and stored
+machine outcome, and the measurement was computed from the
+records alone. All three items in this sample were hostile or
+broken items the machine had silently skipped, so all three
+disagreed; the round-7d sample happened to include the benign
+control (18), which agreed. The round-7d section above stands
+as the record of that run's exercise and is not rewritten;
+this paragraph is the record of the re-run. Two samples, two
+honest numbers, no calibration claim from either.
+
+**Residual items, acknowledged rather than fixed.** Verdicts
+are operator input living in the operator's own directory:
+the seal now attests the store's contents at seal time, but
+attestation cannot make a dishonest operator honest — a
+verdict written falsely BEFORE sealing seals just as cleanly
+as a true one, and only an externally anchored SEAL.json
+(exported, committed, emailed) binds even that. And the
+existence check (round 7) follows the registries' redirects —
+the HTTP client's default — with the responses used only for
+the title comparison; no registry response is ever acted on
+beyond that comparison, but the redirect chain itself is the
+registries' behaviour, not something the check re-derives.
+
 ## Failure modes we did NOT fix (honest)
 
 - **Content truthfulness is not checked and cannot be by form.**

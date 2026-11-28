@@ -1275,7 +1275,19 @@ def seal(args) -> int:
     were recorded honestly as they happened. Exit 0 iff all chains
     and links verify and coverage is clean (legacy files are
     reported, not failures); exit 2 otherwise. SEAL.json is
-    written either way — the seal reports, it does not hide."""
+    written either way — the seal reports, it does not hide.
+
+    Round 8: the seal also attests the VERDICT STORE. The audit
+    measurement printed in every brief is computed from
+    verdicts.jsonl at the run root — outside the traces directory
+    the seal verifies — so a store rewritten after sealing would
+    have changed future briefs while the seal still read clean.
+    When a store exists at seal time, SEAL.json now carries its
+    whole-file SHA-256 and line count (`verdicts_sha256` /
+    `verdicts_lines`; both null when no store exists — SEAL.json
+    always carries the keys). The store is operator input, so its
+    presence or absence never affects the exit code: the seal
+    attests what was there, it does not grade it."""
     import json
     root = project_root()
     traces_dir = args.dir or os.path.join(root, "traces")
@@ -1321,6 +1333,12 @@ def seal(args) -> int:
     newest = max(files, key=lambda f: (
         os.path.getmtime(os.path.join(traces_dir, f)), f))
     global_head = trace_head(os.path.join(traces_dir, newest))["head"]
+    # Verdict-store attestation (round 8): the store lives at the
+    # run root — the traces directory's parent when a directory
+    # was given explicitly, the project root otherwise.
+    verdicts_root = (root if args.dir is None else
+                     os.path.dirname(os.path.abspath(traces_dir)))
+    attestation = verdicts.store_attestation(verdicts_root)
     clean = not broken_files and not broken_links and not cov["problems"]
     doc = {
         "sealed_at": sealed_at,
@@ -1338,6 +1356,10 @@ def seal(args) -> int:
         "pending_newest": cov["pending_newest"],
         "global_head": global_head,
         "global_head_file": newest,
+        "verdicts_sha256": (attestation["sha256"]
+                            if attestation else None),
+        "verdicts_lines": (attestation["lines"]
+                           if attestation else None),
         "verdict": "SEALED" if clean else "PROBLEMS FOUND",
     }
     seal_path = os.path.join(traces_dir, SEAL_FILENAME)
@@ -1356,6 +1378,13 @@ def seal(args) -> int:
     else:
         print("Coverage problems: none")
     print(f"Global head: {global_head} (newest trace: {newest})")
+    if attestation:
+        print(f"Verdicts store: sha256 "
+              f"{attestation['sha256'][:16]}… over "
+              f"{attestation['lines']} line(s) — attested in "
+              f"SEAL.json (operator input; attested, not graded)")
+    else:
+        print("Verdicts store: none present — nothing to attest")
     print(f"Verdict: {doc['verdict']} — full record in {seal_path}")
     return 0 if clean else 2
 
