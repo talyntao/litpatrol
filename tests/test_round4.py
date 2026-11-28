@@ -130,9 +130,13 @@ class TestRunLock(unittest.TestCase):
             shutil.rmtree(tmp)
 
     def _write_lock(self, dest, age_hours):
+        # The holder pid must be a LIVE one (this test process):
+        # since the round-5 fix, a lock whose recorded pid is
+        # provably dead is taken over regardless of age, so the old
+        # stand-in pid=99999 no longer represents a held lock.
         started = datetime.now(timezone.utc) - timedelta(hours=age_hours)
         with open(os.path.join(dest, ".litpatrol.lock"), "w") as fh:
-            fh.write(f"pid=99999\nstarted={started.isoformat()}\n")
+            fh.write(f"pid={os.getpid()}\nstarted={started.isoformat()}\n")
 
     def test_fresh_lock_aborts_cli_run_with_exit_4(self):
         tmp, dest = _fresh_copy()

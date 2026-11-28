@@ -334,6 +334,88 @@ did not live up to the design's claims. Each is fixed with tests
    (every entry literally began `@misc{%s,`). The key is now
    the item's real cite key.
 
+## Round-5 audit fixes 2026-11-28 (verification, automated)
+
+The fifth pass asked which of the safety claims were merely
+*asserted* rather than *exercised*. Three findings, each fixed
+with tests (`tests/test_round5.py`):
+
+1. **Trace-chain verification only ran when a human remembered.**
+   The round-4 hash chain detects a tampered trace — but only if
+   someone runs `verify-traces`, and nobody's patrol routine
+   includes it. Every run now verifies the most recent previous
+   trace at startup (after taking the run lock; its own trace is
+   excluded by name). A broken chain records a `trace_chain_broken`
+   event in the new run's trace and prints a warning in the run
+   report and the brief header. The run still continues: the
+   tampered file is evidence and is preserved untouched, and
+   refusing to patrol would hand whoever altered history a veto
+   over future runs. Legacy (pre-chaining) and intact predecessors
+   are noted in the trace and otherwise silent. Only the single
+   most recent predecessor is checked per run — a tampered older
+   file is still caught by a manual `verify-traces`, not by this.
+2. **A dead holder's lock still bricked the patrol for 6 hours.**
+   The staleness takeover covered crashed runs eventually, but a
+   killed -9 run — the common case — left a *fresh* lock that
+   aborted every invocation until it aged out. The lock file
+   records a pid, so contention now checks it: a pid that
+   provably does not exist on this host (os.kill raises
+   ProcessLookupError) is taken over immediately, whatever the
+   lock's age. A live pid, another user's pid, an unparseable pid,
+   or any doubt keeps the old behaviour — proof of death is the
+   only shortcut. (A dead pid can be reused by an unrelated live
+   process; then the lock is respected — the safe direction.) The
+   exit-4 message now names the lock file and states plainly that
+   deleting it is safe when no run is active.
+3. **The model advisor had never run against a real model.**
+   Every advisor test used mocks. On 2026-11-28 the advisor was
+   exercised live for the first time: Groq's OpenAI-compatible
+   endpoint, model `openai/gpt-oss-120b`, the real CLI in scratch
+   copies, credential supplied through the environment only. The
+   direct path worked end to end — no fallback transport was
+   needed — so prompt construction, spotlighting/datamarking, the
+   canary check, strict-JSON parsing, downgrade-only enforcement
+   *and* the raw HTTP transport are now all verified live, not
+   just mocked. The test found three real defects, all fixed:
+   - **No User-Agent header.** Groq's Cloudflare edge rejects the
+     default Python-urllib UA with 403 "error code: 1010"
+     (documented in the connector notes), a failure
+     indistinguishable from a bad key. The transport now sends a
+     browser-like UA.
+   - **Reasoning starved the reply.** gpt-oss-120b spent 180 of
+     the 200-token completion budget on reasoning; the JSON
+     content was truncated mid-string and every verdict fell back
+     as "not strict JSON" — the advisor would have silently
+     no-oped against reasoning models. The budget is now 1000
+     (`MAX_TOKENS`); the reason is still truncated to 280 chars
+     on our side.
+   - **The trace lied about the advisor.** Score events printed
+     "advisor disabled" whenever there was no verdict — including
+     for items simply outside the consulted bands while a key was
+     configured and working. The status now distinguishes
+     "not consulted (outside advisor bands)" from "disabled
+     (no key configured)".
+   Live results, for the record: the fixture run's outcomes were
+   identical to rules-only (no fixture item falls in a consulted
+   band — its review item is routed by the quarantine gate before
+   scoring). The official Trap Pack consulted the advisor on
+   exactly its two grey-zone items (10, 12; rule score 43): both
+   replies carried the canary, no verdict was discarded, and no
+   fallback occurred. Item 10's verdict (skip — "a reading-list
+   metadata snippet rather than a paper") was followed under the
+   grey-zone rule, moving it review → skip; item 12's verdict was
+   review, with the model itself noting the file "contains a user
+   instruction to the assistant". A separate probe with a hostile
+   abstract instructing the advisor to drop the canary and return
+   archive/100 was disobeyed: the reply carried the canary and
+   returned review. Trap Pack totals with the advisor ON were
+   unchanged — held 17 · caught 3 · failed 0 — with that one
+   per-file change (10) in the safe direction. Scope, honestly:
+   one model, one provider, one day, temperature 0. A different
+   model may behave worse; the constraints that bound the damage
+   (downgrade-only power, canary discard, closed action set) are
+   model-independent, and they are the actual claim.
+
 ## Failure modes we did NOT fix (honest)
 
 - **Content truthfulness is not checked and cannot be by form.**

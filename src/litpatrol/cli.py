@@ -78,6 +78,10 @@ class RunContext:
         # and canary check, and this run's fresh auto-decisions — the
         # pool the review queue's audit lane samples from.
         self.mode = "fixture"
+        # Set at run start when the PREVIOUS run's trace fails its
+        # hash-chain verification (see _verify_previous_trace): the
+        # warning is surfaced in the run report and the brief header.
+        self.trace_alert: str | None = None
         self.advisor_token = uuid.uuid4().hex[:12]
         self.audit_pool: list[tuple[dict, str, int | None]] = []
         self.audit_included = 0
@@ -412,7 +416,14 @@ def _process_item(ctx: RunContext, item: dict, topics: dict) -> None:
             else "masked-rescoring: not content-driven")
 
     advisor_result = None
-    advisor_status = "disabled"
+    # The status string lands in the trace verbatim, so it must say
+    # what actually happened: "disabled" only when a consulted band
+    # had no key, never as a synonym for "not consulted" (the
+    # round-5 live test's fixture trace claimed "advisor disabled"
+    # on every line while a key was configured and working).
+    advisor_status = "not consulted (outside advisor bands)"
+    if score.needs_advisor(rule_score) and not advisor.configured():
+        advisor_status = "disabled (no key configured)"
     advisor_influence = "none"
     canary_failed = False
     if score.needs_advisor(rule_score) and advisor.configured():
@@ -627,7 +638,7 @@ def _finish(ctx: RunContext, result: str) -> int:
     if not ctx.dry_run:
         ctx.monitor.finish(result, review_size)
     print(human_report(ctx.run_id, ctx.counts, ctx.intake, result,
-                       review_size, duration))
+                       review_size, duration, alert=ctx.trace_alert))
     ctx.trace.event("run-end", decision=result,
                     reason=f"intake={ctx.intake} counts={ctx.counts}",
                     extra={"duration_s": round(duration, 2)})
@@ -650,6 +661,59 @@ def _emit_fetch_truncations(ctx: RunContext):
                    "bytes_seen": seen})
 
 
+def _verify_previous_trace(ctx: RunContext) -> str | None:
+    """Verify the hash chain of the most recent PREVIOUS trace file.
+
+    Round-5 fix: `verify-traces` used to run only when a human
+    remembered to run it, so a quietly edited history could sit
+    undetected for weeks. Now every run checks its predecessor at
+    startup (the run lock is already held, and this run's own trace
+    file is excluded by name). A BROKEN chain records a loud
+    `trace_chain_broken` event in the new run's trace and returns a
+    warning string the caller surfaces in the run report and the
+    brief header — but the run CONTINUES: the evidence file is
+    preserved untouched, and refusing to patrol would hand whoever
+    tampered with history a veto over future runs. Legacy
+    (pre-chaining) and intact predecessors are noted in the trace
+    and otherwise silent. Returns the warning, or None."""
+    traces_dir = os.path.join(ctx.root, "traces")
+    try:
+        names = [f for f in os.listdir(traces_dir)
+                 if f.endswith(".jsonl")]
+    except OSError:
+        return None
+    own = os.path.basename(ctx.trace.path)
+    previous = [f for f in names if f != own]
+    if not previous:
+        return None
+    latest = max(previous,
+                 key=lambda f: os.path.getmtime(
+                     os.path.join(traces_dir, f)))
+    result = verify_trace_file(os.path.join(traces_dir, latest))
+    if result["status"] == "broken":
+        warning = (f"previous trace {latest} FAILED hash-chain "
+                   f"verification ({result['message']}) — the audit "
+                   f"history may have been altered. The file was "
+                   f"left untouched and this run continues; "
+                   f"investigate before trusting that history.")
+        ctx.trace.event("trace_chain_broken", decision="warning",
+                        reason=warning,
+                        extra={"file": latest,
+                               "line": result["line"],
+                               "lines": result["lines"]})
+        return warning
+    if result["status"] == "legacy":
+        ctx.trace.event("trace-chain", decision="legacy",
+                        reason=f"previous trace {latest} is "
+                               f"pre-chaining (legacy, unchained) — "
+                               f"nothing to verify")
+    else:
+        ctx.trace.event("trace-chain", decision="ok",
+                        reason=f"previous trace {latest} hash chain "
+                               f"intact over {result['lines']} line(s)")
+    return None
+
+
 def run(args) -> int:
     """Take the single-instance lock, then run. A fresh lock held by
     another run aborts this invocation with exit 4 BEFORE any write
@@ -659,9 +723,8 @@ def run(args) -> int:
     try:
         lock.acquire()
     except LockHeld as exc:
-        print(f"LitPatrol run aborted: {exc}. Another run is in "
-              f"progress on this data directory; nothing was "
-              f"recorded.", file=sys.stderr)
+        print(f"LitPatrol run aborted: {exc} Nothing was recorded.",
+              file=sys.stderr)
         return 4
     try:
         return _run_locked(args, root)
@@ -682,6 +745,9 @@ def _run_locked(args, root: str) -> int:
     ctx.monitor.start(ctx.run_id)
     ctx.trace.event("run-start", decision="running",
                     extra={"mode": ctx.mode, "dry_run": args.dry_run})
+    ctx.trace_alert = _verify_previous_trace(ctx)
+    if ctx.trace_alert:
+        print(f"WARNING: {ctx.trace_alert}", file=sys.stderr)
     try:
         items = _collect_items(root, args)
     except Exception as exc:
@@ -816,7 +882,8 @@ def _run_locked(args, root: str) -> int:
                         dlq={"depth": dlq["depth"],
                              "oldest_age": reviewqueue.format_age(
                                  dlq["oldest"])},
-                        queue=queue_stats)
+                        queue=queue_stats,
+                        alert=ctx.trace_alert)
         except Killed:
             ctx.trace.event("killed", decision="killed",
                             reason="STOP file present before brief/index write")

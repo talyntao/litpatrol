@@ -32,6 +32,26 @@ DEFAULT_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_MODEL = "gpt-4o-mini"
 TIMEOUT_SECONDS = 20
 
+# Completion budget for one verdict. Reasoning models (e.g.
+# gpt-oss-120b) spend completion tokens on reasoning BEFORE the
+# visible content; at the old cap of 200 the live test (2026-11-28,
+# SAFETY.md round-5) saw 180 reasoning tokens starve the JSON reply
+# into truncation — every verdict fell back as "not strict JSON"
+# and the advisor silently no-oped. 1000 leaves headroom for
+# reasoning while still bounding the cost of one verdict; the
+# reason is truncated to 280 chars on our side regardless.
+MAX_TOKENS = 1000
+
+# A normal browser-like User-Agent. Some providers' edges reject the
+# default Python-urllib UA outright — Groq's Cloudflare front door
+# answers it with 403 "error code: 1010", which is indistinguishable
+# from an auth failure (documented in the Groq connector notes; the
+# connector's own probe sends a browser UA for this reason). The
+# transport sets one so a working key is never mistaken for a bad
+# one; the header identifies nothing sensitive.
+USER_AGENT = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/126.0 Safari/537.36")
+
 SYSTEM_PROMPT = (
     "You are a research-triage advisor. Judge ONLY the supplied paper "
     "title and abstract. Reply with strict JSON and nothing else: "
@@ -122,13 +142,14 @@ def advise(title: str, abstract: str, metadata: dict | None = None,
             {"role": "user", "content": user_content},
         ],
         "temperature": 0,
-        "max_tokens": 200,
+        "max_tokens": MAX_TOKENS,
     }).encode("utf-8")
     req = urllib.request.Request(
         f"{base_url}/chat/completions",
         data=payload,
         headers={"Content-Type": "application/json",
-                 "Authorization": f"Bearer {api_key}"},
+                 "Authorization": f"Bearer {api_key}",
+                 "User-Agent": USER_AGENT},
         method="POST")
     try:
         with urllib.request.urlopen(req, timeout=TIMEOUT_SECONDS) as resp:

@@ -85,7 +85,8 @@ Human queue: review.md · Library: library/brief.md</p>
 
 
 def human_report(run_id: str, counts: dict, intake: int, result: str,
-                 review_size: int, duration_s: float) -> str:
+                 review_size: int, duration_s: float,
+                 alert: str | None = None) -> str:
     lines = [
         f"LitPatrol run {run_id} — {result}",
         f"  Looked at {intake} items in {duration_s:.1f}s.",
@@ -94,6 +95,8 @@ def human_report(run_id: str, counts: dict, intake: int, result: str,
         f"sent {counts.get('review', 0)} to the human review queue.",
         f"  Review queue now holds {review_size} item(s) — see review.md.",
     ]
+    if alert:
+        lines.append(f"  ⚠ TRACE WARNING: {alert}")
     if counts.get("quarantine", 0):
         lines.append("  Quarantined items were NOT archived and NOT acted on. "
                      "See quarantine/ for the matched snippets.")

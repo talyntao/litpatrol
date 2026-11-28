@@ -50,13 +50,16 @@ def _provenance_line(entry: dict) -> str | None:
 def build_brief(root: str, archived: list[dict], notes: dict[str, str],
                 conflicts: set[str] | None = None,
                 dlq: dict | None = None,
-                queue: dict | None = None) -> str:
+                queue: dict | None = None,
+                alert: str | None = None) -> str:
     """archived: rows from Archive.archived_items(); notes: item_id -> the
     first line of the note's 'Why it matters' section (the abstract's
     first sentence, truncated). conflicts: item ids to flag as
     CONFLICTING. dlq: {"depth", "oldest_age"} for the dead-letter
     queue. queue: review-queue stats {"shortlist", "deferred",
-    "oldest_deferred_age"}."""
+    "oldest_deferred_age"}. alert: a warning (e.g. a broken trace
+    hash chain detected at run start) printed prominently in the
+    header, or None."""
     conflicts = conflicts or set()
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     lines = [f"# Reading brief — week of {today}", "",
@@ -65,6 +68,8 @@ def build_brief(root: str, archived: list[dict], notes: dict[str, str],
              "hand-picked after the run.", "",
              f"_{UNTRUSTED_HEADER}_", "",
              f"_{PROVENANCE_NOTE}_", ""]
+    if alert:
+        lines += [f"**⚠ Trace warning:** {alert}", ""]
     if queue is not None:
         lines.append(
             f"**Review queue:** {queue.get('shortlist', 0)} in today's "
