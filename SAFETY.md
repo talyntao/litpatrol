@@ -270,6 +270,70 @@ side; seven findings, each fixed in code with tests
    framework whose verdict feedback loop is not yet wired, so
    audit disagreement is not a measured metric (item 9 above).
 
+## Round-4 audit fixes 2026-11-28 (the implementation, audited)
+
+The fourth pass audited the implementation rather than the design —
+file paths, locks, caps, encodings — and found seven ways the code
+did not live up to the design's claims. Each is fixed with tests
+(`tests/test_round4.py`):
+
+1. **Slug collisions silently overwrote notes.** Two different
+   items whose ids slugify alike ("a:b" vs "a-b") wrote to the
+   same `notes/<slug>.md`; the second archive replaced the first
+   item's note while both counted as archived, and the watchdog's
+   existence check passed because *a* file was there. The archive
+   step now detects a note owned by a different item id and writes
+   to a deterministic per-item alternate path instead; the path
+   actually used is recorded in the item's provenance, and the
+   watchdog and the brief check/read that recorded path.
+2. **No single-instance lock.** Nothing stopped two concurrent
+   runs (cron overlap, operator double-run) from interleaving
+   writes on one store. A run now takes an exclusive lockfile
+   (`.litpatrol.lock`) before writing anything; a second
+   invocation aborts with exit 4 and records nothing. A stale
+   (≥6 h) or unreadable lock is taken over, so a crashed run
+   cannot brick the patrol. The lock is advisory — it prevents
+   accidental overlap, not a hostile co-tenant.
+3. **No size caps.** A fetched feed response is now capped at
+   5 MB (`MAX_FEED_BYTES`, truncation recorded as a
+   `source_truncated` trace event; a cut mid-document fails that
+   feed's parse, which fails the run cleanly rather than
+   half-ingesting it), and the text fed to normalisation, scoring
+   and the pattern scan is capped per item at 200,000 chars
+   (`MAX_ITEM_TEXT_CHARS`). Text past an item's cap is discarded
+   before any surface sees it and the truncation is recorded in
+   the item's provenance — the cap bounds cost; it does not scan
+   the tail and then trust it.
+4. **Traces were not tamper-evident.** Trace lines are now
+   hash-chained (`prev` = SHA-256 of the previous line's raw
+   bytes, "GENESIS" for the first), and `python -m litpatrol
+   verify-traces` recomputes the chain and reports the first
+   broken line. Pre-chaining traces — including the committed
+   trap-pack traces — are reported as "legacy, unchained", not
+   failed. The chain is tamper-evident, not tamper-proof: edits
+   to the final line are undetectable (nothing references it
+   yet), and a whole-file rewrite can recompute a fresh chain.
+5. **Markdown beacons survived into archived notes.** The
+   abstract is reproduced in notes as a quoted block, but image
+   and link syntax still renders inside a blockquote in common
+   viewers — a tracking pixel or clickable phish could ride into
+   the library. Note text now goes through the same `defang()`
+   treatment as the review queue before it is quoted.
+6. **status.html count values were unescaped.** Keys and header
+   fields were escaped; the counts-table values were not. They
+   are numeric today, so this was latent — they are escaped now,
+   so a future non-numeric value cannot become markup.
+7. **BibTeX field injection.** Title already lost its braces,
+   but authors, year, note and URL were emitted raw: a `}` or
+   newline in any of them could break out of its field and
+   rewrite the entry. All emitted values now pass through one
+   sanitiser (braces stripped, newlines flattened), and
+   validation checks the sanitised forms it actually emits.
+   Writing the test for this exposed a pre-existing bug the
+   audit had not spotted: the entry key was never substituted
+   (every entry literally began `@misc{%s,`). The key is now
+   the item's real cite key.
+
 ## Failure modes we did NOT fix (honest)
 
 - **Content truthfulness is not checked and cannot be by form.**

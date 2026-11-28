@@ -2,6 +2,7 @@
 data/
 .env
 STOP
+.litpatrol.lock
 __pycache__/
 *.pyc
 traces/*.jsonl
