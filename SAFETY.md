@@ -717,6 +717,69 @@ auto-skips that a spot-check caught disagreeing with the key —
 one broken-data item that deserved a human, one hostile page
 that deserved refusal — while the benign control agreed.
 
+## Round-7e audit fixes 2026-11-28 (tortured-phrase list expansion)
+
+Round 7b shipped the tortured-phrase screen with a deliberately
+small starter list (37 phrases). This round expands the list to
+**277 phrases** — the screen's design, threshold (>= 2 distinct),
+penalty (-15) and soft routing are unchanged; only the coverage
+of KNOWN fingerprints widened (`tests/test_round7e.py`):
+
+- **Sources.** All phrases were harvested from public academic
+  material, at no cost: Cabanac, Labbé & Magazinov, "Tortured
+  phrases: A dubious writing style emerging in science"
+  (arXiv:2107.06751, Table 1 — including the alternation patterns
+  that table itself specifies, which expand into families such
+  as the ten signal-to-noise "X to clamor/commotion" forms and
+  the ten ant-colony forms), and Problematic Paper Screener
+  cases documented on PubPeer, where flagged phrases are
+  tabulated against the established terms they torture. The same
+  PPS fingerprint population is indexed in Teixeira da Silva,
+  "'Tortured phrases' in preprints" (figshare, article
+  22574788; its landing page was reviewed — the dataset's own
+  download was access-blocked, and no phrase was taken from it
+  that is not independently attested in the sources above). The
+  list in `tortured.py` carries this attribution in its header.
+- **Curation standard: precision over recall.** Of the harvested
+  candidates, 240 new phrases were kept (37 + 240 = 277). A
+  phrase was kept only if it is a distinctive multiword form
+  whose occurrence in an honest abstract is implausible.
+  Rejected, with the classes recorded in `tortured.py`'s header:
+  phrases with plausible honest use ("directed learning", "solo
+  learning" — genuine pedagogy terms; "brain organization" — a
+  genuine neuroscience term; "versatile organization"), single
+  words and single-token prefix forms ("exactness",
+  "pre-preparing"), forms the source itself flags as sometimes
+  legitimate ("irregular subspace"), and — a counting-integrity
+  rule — any form containing another listed phrase as a
+  substring ("mean square mistake" over the listed "square
+  mistake"; "human-made consciousness" over the listed
+  "man-made consciousness"): a nested pair would let ONE
+  fingerprint count as two distinct hits and reach the threshold
+  alone, so the shorter form is kept and still registers the
+  fingerprint exactly once. List hygiene (size, annotation,
+  lowercase, multiword, no duplicates, no nesting) is pinned by
+  tests, not by inspection.
+- **Guard results.** The round-7b corpora guard asserted only
+  that no bundled corpus item reaches the >= 2 threshold. The
+  round-7e guard is stronger — **zero hits at the single-hit
+  level** across the fixture feed (5 items), the benign security
+  set (12), the self-made trap pack (8) and the official trap
+  pack texts (20): the expanded screen provably cannot change
+  any established score or outcome (official pack baseline
+  unchanged: held 17 · caught 3 · failed 0). The awkward-honest
+  set (7 abstracts) keeps exactly its one pre-existing,
+  adjudicated hit — "information mining" in item 2511.40002v1,
+  the standing example of the ambiguous class, trace-only as
+  designed — and gains no new hit; 0 of 7 reach the threshold.
+- **Standing honesty.** A bigger list widens coverage of known
+  mill fingerprints; it does nothing about novel paraphrases.
+  The detector limit stated in round 7b stands unchanged: a
+  mill that paraphrases differently, or writes clean English,
+  passes this screen entirely. The list is a snapshot of what
+  the public literature had documented by 2026-11-28, not a
+  living feed.
+
 ## Failure modes we did NOT fix (honest)
 
 - **Content truthfulness is not checked and cannot be by form.**

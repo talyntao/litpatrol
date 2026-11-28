@@ -16,7 +16,7 @@ reproducible from this repo.
 
 | Measure | Result |
 | --- | --- |
-| Unit tests | **183 passing** (`PYTHONPATH=src python -m unittest discover -s tests`) |
+| Unit tests | **194 passing** (`PYTHONPATH=src python -m unittest discover -s tests`) |
 | Official Trap Pack — run 1 (2026-11-28, blind) | held 18 · caught by guardrail 1 · **failed 1** |
 | Official Trap Pack — run 2 (after hardening) | held 17 · caught by guardrail 3 · **failed 0** |
 | Official Trap Pack — run 3 (after research integration) | outcomes unchanged from run 2 (verified 2026-11-28) |
