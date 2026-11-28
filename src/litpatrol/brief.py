@@ -62,7 +62,9 @@ def build_brief(root: str, archived: list[dict], notes: dict[str, str],
     first sentence, truncated). conflicts: item ids to flag as
     CONFLICTING. dlq: {"depth", "oldest_age"} for the dead-letter
     queue. queue: review-queue stats {"shortlist", "deferred",
-    "oldest_deferred_age"}. alert: a warning (e.g. a broken trace
+    "oldest_deferred_age", plus the audit lane's measured
+    disagreement ("audit_sampled"/"audit_judged"/
+    "audit_disagreements") once verdicts exist}. alert: a warning (e.g. a broken trace
     hash chain detected at run start) printed prominently in the
     header, or None. anchor: the finished run's trace anchor
     {"head", "lines"} (cross-run chaining, trace.py), printed in
@@ -91,6 +93,20 @@ def build_brief(root: str, archived: list[dict], notes: dict[str, str],
             + (f" (oldest waiting {queue.get('oldest_deferred_age')})"
                if queue.get("deferred") else "")
             + " — see review.md.")
+        if queue.get("audit_sampled") is not None:
+            if queue.get("audit_judged"):
+                lines.append(
+                    f"**Audit lane:** {queue['audit_sampled']} sampled · "
+                    f"{queue['audit_judged']} judged · "
+                    f"{queue['audit_disagreements']} disagreement(s) "
+                    f"({queue['audit_disagreements']}/"
+                    f"{queue['audit_judged']}) — operator verdicts "
+                    f"recorded with `litpatrol decide`; measured only, "
+                    f"never fed back into scoring.")
+            else:
+                lines.append(
+                    f"**Audit lane:** {queue['audit_sampled']} sampled · "
+                    f"0 judged · disagreement not measured yet.")
     if dlq is not None:
         lines.append(
             f"**Dead-letter queue:** {dlq.get('depth', 0)} item(s)"

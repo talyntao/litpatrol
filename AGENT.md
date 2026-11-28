@@ -27,9 +27,13 @@ advisor.py    Layer 2 optional model advisor (strict JSON, fallback,
 quarantine.py deterministic injection screen + broken-data gate,
               itemised structured-data defects
 reviewqueue.py the human queue: risk ranking + age term, 20-item
-              daily shortlist, deferred lane, audit lane (sampling
-              framework only — verdict feedback not yet wired, so
-              audit disagreement is not measured), legacy import
+              daily shortlist, deferred lane, audit lane (verdicts
+              recorded via the decide subcommand; disagreement
+              measured in the brief, never fed back into scoring),
+              legacy import
+verdicts.py   operator verdict store (verdicts.jsonl at the run
+              root) + the audit lane's measured disagreement;
+              read by reporting only — never by a decision path
 archive.py    notes + BibTeX + index (temp -> validate -> rename)
 brief.py      weekly reading brief, rebuilt from the archive, with
               provenance lines, CONFLICTING flags, queue/DLQ status
@@ -39,7 +43,7 @@ trace.py      append-only JSONL audit trail (input hashes,
               hash-chained lines, chain verification)
 runlock.py    single-instance run lock (exit 4 on contention)
 cli.py        the run loop, budgets, kill-switch checks, exit codes,
-              the redrive, verify-traces and seal subcommands
+              the redrive, decide, verify-traces and seal subcommands
 ```
 
 Design note: LitPatrol is an instance of the Dual-LLM pattern
@@ -76,6 +80,10 @@ failure modes cannot dodge both thresholds. At most 2 versions of
 one normalised title are archived per run; further versions go to
 the review queue ("version cap").
 `python -m litpatrol redrive` re-queues dead-lettered items.
+`python -m litpatrol decide --item <ID> --verdict <outcome>` records
+the operator's verdict on a queued item into `verdicts.jsonl`; the
+audit lane's disagreement is computed from those verdicts and
+reported in the brief — measured only, never fed back into scoring.
 
 ## Run ledger (watchdog)
 

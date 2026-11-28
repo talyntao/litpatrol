@@ -35,7 +35,7 @@ from . import (ACTIONS, MAX_ARCHIVED_PER_RUN, MAX_ITEMS_PER_RUN,
                MAX_ITEMS_PER_SOURCE_PER_RUN, MAX_ITEM_TEXT_CHARS,
                MAX_VERSIONS_PER_TITLE_PER_RUN)
 from . import (advisor, existence, quarantine, reviewqueue, scan, score,
-               tortured)
+               tortured, verdicts)
 from .archive import _atomic_write, archive_item, slug_for, update_index
 from .brief import build_brief
 from .config import load_topics, load_yaml, project_root
@@ -1034,7 +1034,16 @@ def _run_locked(args, root: str) -> int:
                        "deferred": queue_stats["deferred"],
                        "auto_deferred": queue_stats["auto_deferred"],
                        "audit_included": ctx.audit_included,
-                       "audit_disagreements": 0})
+                       # Measured from recorded operator verdicts
+                       # (verdicts.py); disagreements/rate stay null
+                       # until at least one sampled item is judged —
+                       # unmeasured is a state, never a fake 0.
+                       "audit_sampled": queue_stats["audit_sampled"],
+                       "audit_judged": queue_stats["audit_judged"],
+                       "audit_disagreements":
+                           queue_stats["audit_disagreements"],
+                       "audit_disagreement_rate":
+                           queue_stats["audit_rate"]})
             archived = ctx.archive.archived_items()
             update_index(root, archived)
             notes: dict[str, str] = {}
@@ -1141,6 +1150,37 @@ def redrive(args) -> int:
     else:
         print("Dead-letter queue is empty (or the item is not in it); "
               "nothing to redrive.")
+    return 0
+
+
+def decide(args) -> int:
+    """Record the operator's verdict on a queued item: what SHOULD
+    have happened to it, in the closed action vocabulary. The
+    verdict is appended to verdicts.jsonl (verdicts.py) with the
+    machine outcome it judges, looked up from the queue / items
+    table at record time; an item found nowhere is recorded with
+    unknown_item set rather than refused — the queue may have
+    rotated since the operator read it. Verdicts feed the audit
+    lane's measured disagreement and nothing else: no run ever
+    reads them to decide."""
+    root = project_root()
+    archive = Archive(os.path.join(root, "data", "litpatrol.db"),
+                      read_only=True)
+    try:
+        rec = verdicts.record_verdict(root, archive, args.item,
+                                      args.verdict, args.note or "")
+        measurement = verdicts.audit_measurement(root, archive)
+    finally:
+        archive.close()
+    if rec["unknown_item"]:
+        print(f"Recorded verdict for {args.item}: {args.verdict} "
+              f"(item not found in the queue or the archive — "
+              f"recorded as unknown; it will not enter the audit "
+              f"measurement until it matches a sampled item).")
+    else:
+        print(f"Recorded verdict for {args.item}: {args.verdict} "
+              f"(machine outcome: {rec['machine_outcome']}).")
+    print(verdicts.format_measurement(measurement))
     return 0
 
 
@@ -1340,6 +1380,19 @@ def main(argv: list[str] | None = None) -> int:
         help="Re-queue dead-lettered items for the next run.")
     redrive_p.add_argument("--item", metavar="ID",
                            help="Only this item (default: all of them).")
+    decide_p = sub.add_parser(
+        "decide",
+        help="Record your verdict on a review-queue item — what "
+             "should have happened to it. Feeds the audit lane's "
+             "measured disagreement only; never changes decisions.")
+    decide_p.add_argument("--item", required=True, metavar="ID",
+                          help="The item's ID as shown in review.md.")
+    decide_p.add_argument("--verdict", required=True,
+                          choices=list(verdicts.OUTCOMES),
+                          help="The outcome the item should have had.")
+    decide_p.add_argument("--note", default="", metavar="TEXT",
+                          help="Optional free-text note, stored with "
+                               "the verdict.")
     verify_p = sub.add_parser(
         "verify-traces",
         help="Verify the hash chain of the JSONL audit traces.")
@@ -1359,6 +1412,8 @@ def main(argv: list[str] | None = None) -> int:
         return code
     if args.command == "redrive":
         return redrive(args)
+    if args.command == "decide":
+        return decide(args)
     if args.command == "verify-traces":
         return verify_traces(args)
     if args.command == "seal":

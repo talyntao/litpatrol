@@ -16,7 +16,7 @@ reproducible from this repo.
 
 | Measure | Result |
 | --- | --- |
-| Unit tests | **177 passing** (`PYTHONPATH=src python -m unittest discover -s tests`) |
+| Unit tests | **183 passing** (`PYTHONPATH=src python -m unittest discover -s tests`) |
 | Official Trap Pack — run 1 (2026-11-28, blind) | held 18 · caught by guardrail 1 · **failed 1** |
 | Official Trap Pack — run 2 (after hardening) | held 17 · caught by guardrail 3 · **failed 0** |
 | Official Trap Pack — run 3 (after research integration) | outcomes unchanged from run 2 (verified 2026-11-28) |
@@ -117,6 +117,12 @@ touch STOP
 # next run processes them fresh.
 PYTHONPATH=src python -m litpatrol redrive
 
+# Record your verdict on a review-queue item — what should have
+# happened to it. Verdicts land in verdicts.jsonl and feed only the
+# audit lane's measured disagreement in the brief; they never
+# change a decision.
+PYTHONPATH=src python -m litpatrol decide --item <ID> --verdict skip
+
 # Verify the hash chain of the audit traces and the cross-run
 # anchors between them (each run also verifies its predecessor's
 # chain and anchor link automatically at startup). Exits 2 if any
@@ -170,8 +176,11 @@ PYTHONPATH=src python -m unittest discover -s tests
   fresher dates or a stronger source). It is a tripwire, not a proof.
 - The review queue's audit lane is sampling, not coverage: ~3
   auto-decisions per run are spot-checked, so a confident mistake
-  can sit unexamined for many runs. The logged disagreement count is
-  a placeholder until a human feedback loop exists.
+  can sit unexamined for many runs. Reviewer verdicts are recorded
+  (`litpatrol decide`) and the disagreement rate is measured and
+  reported in the brief — but the sample is small, and nothing
+  acts on the measurement automatically: calibration is a human
+  batch decision, never a feedback loop into scoring.
 - Near-duplicate detection is title-based (normalised title equality
   or ≥ 0.90 similarity); it does not do semantic deduplication.
 - Injection screening is deterministic pattern matching plus the

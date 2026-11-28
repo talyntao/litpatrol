@@ -47,6 +47,7 @@ import os
 import re
 from datetime import datetime, timezone
 
+from . import verdicts as verdicts_mod
 from .archive import _atomic_write
 from .sanitize import defang, sanitize_title
 from .score import ARCHIVE_MIN, REVIEW_MIN
@@ -258,10 +259,15 @@ def render(root: str, archive, audit_included: int = 0) -> dict:
     auto_deferred = [e for e in deferred if is_auto_deferrable(e)]
     oldest_deferred = (min((e["enqueued"] for e in deferred),
                            default=None))
+    measurement = verdicts_mod.audit_measurement(root, archive)
     stats = {"shortlist": len(shortlist), "deferred": len(deferred),
              "oldest_deferred_age": format_age(oldest_deferred),
              "auto_deferred": len(auto_deferred),
-             "audit_included": audit_included}
+             "audit_included": audit_included,
+             "audit_sampled": measurement["sampled"],
+             "audit_judged": measurement["judged"],
+             "audit_disagreements": measurement["disagreements"],
+             "audit_rate": measurement["rate"]}
     lines = ["# LitPatrol review queue", "", WARNING, "",
              f"**Queue:** {stats['shortlist']} in today's shortlist · "
              f"{stats['deferred']} deferred"
@@ -272,6 +278,10 @@ def render(root: str, archive, audit_included: int = 0) -> dict:
                 f"run's shortlist" if audit_included else "")
              + ". Nothing here was archived, and nothing deferred is "
                "deleted — it waits, counted.", "",
+             "**Recording a verdict:** `python -m litpatrol decide "
+             "--item <ID> --verdict <archive|skip|quarantine|review>` "
+             "records what an item should have received. Verdicts are "
+             "measured in the brief, never fed back into scoring.", "",
              f"## Today's shortlist (top {SHORTLIST_CAP} by risk)", ""]
     if not shortlist:
         lines += ["_Queue is empty._", ""]

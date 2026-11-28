@@ -178,7 +178,14 @@ class TestAuditLaneEndToEnd(unittest.TestCase):
             # The fixture run auto-decides 1 archive + 1 skip; both
             # fit in the audit lane's reserved slots.
             self.assertEqual(queue_events[0]["audit_included"], 2)
-            self.assertEqual(queue_events[0]["audit_disagreements"], 0)
+            # Round 7d: disagreement is measured from recorded
+            # verdicts. None exist yet, so the trace must say
+            # "unmeasured" (null), never the old placeholder 0.
+            self.assertEqual(queue_events[0]["audit_sampled"], 2)
+            self.assertEqual(queue_events[0]["audit_judged"], 0)
+            self.assertIsNone(queue_events[0]["audit_disagreements"])
+            self.assertIsNone(
+                queue_events[0]["audit_disagreement_rate"])
             with open(os.path.join(dest, "review.md"),
                       encoding="utf-8") as fh:
                 text = fh.read()
