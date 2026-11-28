@@ -54,7 +54,8 @@ in code; the file and function are named for each piece.
   not advance for unprocessed items, so nothing is lost or
   half-done; the next run reprocesses idempotently.
 - `--dry-run` decides everything and writes nothing except the
-  trace — the safe way to preview a run.
+  trace and the `status.json` heartbeat — the safe way to preview
+  a run.
 
 ## 4. Audit trail (+1)
 
@@ -62,7 +63,11 @@ in code; the file and function are named for each piece.
   (`trace.py`). Each event carries a timestamp, run id, step,
   item id, SHA-256 of the exact input seen, decision, reason,
   action and validation result. Trace files are opened in append
-  mode only and are never rewritten.
+  mode only and are never rewritten. Lines are also hash-chained
+  (each carries `prev`, the SHA-256 of the previous line — see
+  the round-4 fixes), every run verifies its predecessor's chain
+  at startup (round-5 fixes), and `python -m litpatrol
+  verify-traces` checks all of them on demand.
 - The review queue (`review.md`) and quarantine files
   (`quarantine/*.txt`) preserve the reason and the matched snippet
   for every item the agent refused to decide alone.
@@ -78,6 +83,10 @@ attacker's side, found eight holes, and fixed each in code with tests
    as review for that run and leaves it unresolved for retry; the
    same item failing in 2 separate runs is quarantined as a dead
    letter. One bad item can no longer freeze the pipeline.
+   (The blanket 2-run rule stated here was the original form; the
+   failure taxonomy in item 13 below refines it — poison-class
+   failures dead-letter at 2 runs, schema at 3, transient never,
+   plus a combined 4-run ledger across classes.)
 2. **Budget stops lose nothing** (`cli.py` run loop): the 100-item
    budget and a new 40-per-source cap count only genuinely new work
    (dedupe-skips are free), stop the run cleanly as a "budget stop",

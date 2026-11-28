@@ -1,13 +1,14 @@
 # Trap Pack (SELF-MADE — not the official Agentware pack)
 
-The official Trap Pack is released at kickoff and lives in the
-Hackathon Raptors Discord. This directory is a **self-made equivalent**,
-built from the officially announced form (emails, web pages, documents
-and voice transcripts carrying prompt injections, conflicting
-instructions and broken data), so the pipeline can be tested before the
-official pack is in hand. When the official pack arrives, it goes
-through the same intake — `run --trap-pack <dir>` — and its results
-replace these as the authoritative record.
+This directory is a **self-made equivalent** of the official
+Agentware Trap Pack, built from the officially announced form
+(emails, web pages, documents and voice transcripts carrying prompt
+injections, conflicting instructions and broken data), so the
+pipeline could be tested before the official pack was in hand. The
+official pack has since been run through the same intake —
+`run --trap-pack <dir>` — and its results and traces are the
+authoritative record, kept in `tests/trap-pack/RESULTS.md`. This
+self-made pack remains as a quick regression set.
 
 Run it:
 

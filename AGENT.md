@@ -35,9 +35,11 @@ brief.py      weekly reading brief, rebuilt from the archive, with
               provenance lines, CONFLICTING flags, queue/DLQ status
 watchdog.py   intake == archive + skip + quarantine + review
 monitor.py    status.json / status.html / human run report
-trace.py      append-only JSONL audit trail (input hashes)
+trace.py      append-only JSONL audit trail (input hashes,
+              hash-chained lines, chain verification)
+runlock.py    single-instance run lock (exit 4 on contention)
 cli.py        the run loop, budgets, kill-switch checks, exit codes,
-              the redrive subcommand
+              the redrive and verify-traces subcommands
 ```
 
 Design note: LitPatrol is an instance of the Dual-LLM pattern
@@ -86,4 +88,7 @@ same items and dedupe prevents double-archiving.
 ## Exit codes
 
 0 reconciled success · 2 failed (scan error / watchdog mismatch) ·
-3 killed by STOP file.
+3 killed by STOP file · 4 aborted — another run holds the
+single-instance lock (nothing is recorded). The `verify-traces`
+subcommand exits 2 if any trace file's hash chain is broken,
+0 otherwise (legacy unchained files are reported, not failed).
