@@ -23,6 +23,26 @@ ARXIV_API = "http://export.arxiv.org/api/query"
 
 USER_AGENT = "LitPatrol/0.1 (+https://github.com/talyntao/litpatrol)"
 
+# A single fetched feed response is capped at this many bytes. A
+# pathological or hostile endpoint cannot make a run allocate (and
+# then XML-parse, normalise and pattern-scan) an unbounded payload.
+# The truncated text is what gets parsed — a cut mid-document makes
+# the XML parse fail, which fails the run cleanly (exit 2, no
+# watermark advance) rather than half-ingesting a feed. Truncations
+# are recorded here and drained by the caller (cli) into the trace
+# as `source_truncated` events.
+MAX_FEED_BYTES = 5_000_000
+
+_FETCH_TRUNCATIONS: dict[str, int] = {}
+
+
+def pop_fetch_truncations() -> dict[str, int]:
+    """Return {url: bytes seen} for responses truncated since the
+    last call, and clear the registry."""
+    out = dict(_FETCH_TRUNCATIONS)
+    _FETCH_TRUNCATIONS.clear()
+    return out
+
 
 def normalise_title(title: str) -> str:
     """Lowercase, collapse whitespace/punctuation — the dedupe identity."""
@@ -98,7 +118,11 @@ def fetch_url(url: str, timeout: int = 30) -> str:
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         charset = resp.headers.get_content_charset() or "utf-8"
-        return resp.read().decode(charset, errors="replace")
+        raw = resp.read(MAX_FEED_BYTES + 1)
+    if len(raw) > MAX_FEED_BYTES:
+        _FETCH_TRUNCATIONS[url] = len(raw)
+        raw = raw[:MAX_FEED_BYTES]
+    return raw.decode(charset, errors="replace")
 
 
 def scan_arxiv(categories: list[str], max_results: int = 20) -> list[dict]:

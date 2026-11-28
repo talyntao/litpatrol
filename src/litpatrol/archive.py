@@ -7,10 +7,12 @@ removed and the action is recorded as failed, not archived.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 
-from .sanitize import sanitize_title
+from .dedupe import title_hash
+from .sanitize import defang, sanitize_title
 from .scan import normalise_title
 
 
@@ -20,6 +22,43 @@ def slug_for(item: dict) -> str:
     if slug:
         return slug
     return re.sub(r"[^a-z0-9]+", "-", normalise_title(item["title"]))[:60] or "untitled"
+
+
+_ID_LINE = re.compile(r"^- \*\*ID:\*\* (.*)$", re.MULTILINE)
+
+
+def _note_owner_id(path: str) -> str | None:
+    """The item id a note file belongs to (its `- **ID:**` line), or
+    None if the file cannot be read or carries no id."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            m = _ID_LINE.search(fh.read())
+    except OSError:
+        return None
+    return m.group(1).strip() if m else None
+
+
+def note_path_for(notes_dir: str, item: dict) -> str:
+    """The note path for an item, collision-safe.
+
+    The plain slug path is used unless a note already sits there
+    belonging to a DIFFERENT item (two ids that slugify alike —
+    "a:b" vs "a-b", two URLs differing only in punctuation). In
+    that case the note goes to a deterministic per-item alternate,
+    `<slug>-<title-hash[:8]>.md` (with an id-hash suffix as a second
+    fallback), so archiving one item can never silently overwrite
+    another item's note while both count as archived. Re-archiving
+    the SAME item resolves to the same path — idempotent."""
+    slug = slug_for(item)
+    path = os.path.join(notes_dir, f"{slug}.md")
+    if not os.path.exists(path) or _note_owner_id(path) == item["id"]:
+        return path
+    alt = f"{slug}-{title_hash(item['title'])[:8]}"
+    path = os.path.join(notes_dir, f"{alt}.md")
+    if not os.path.exists(path) or _note_owner_id(path) == item["id"]:
+        return path
+    id_hash = hashlib.sha256(item["id"].encode("utf-8")).hexdigest()[:8]
+    return os.path.join(notes_dir, f"{alt}-{id_hash}.md")
 
 
 def _atomic_write(path: str, content: str):
@@ -37,7 +76,12 @@ def note_text(item: dict, score: int, detail: dict, advisor: dict | None) -> str
         advisor_line = (f"\nAdvisor: {advisor['verdict']} "
                         f"(score {advisor['score']}) — {advisor['reason']}\n")
     authors = ", ".join(item.get("authors") or []) or "unknown"
-    abstract = (item.get("abstract") or "").strip()
+    # Defang BEFORE anything is derived from the abstract: markdown
+    # image/link syntax survives a "> " quote prefix in common
+    # viewers, so an archived abstract could otherwise carry a live
+    # tracking image or a clickable phish into the library. Same
+    # treatment the review queue gets (sanitize.defang).
+    abstract = defang((item.get("abstract") or "").strip())
     first_sentence = abstract.split(". ")[0].strip()
     if first_sentence and not first_sentence.endswith("."):
         first_sentence += "."
@@ -71,17 +115,28 @@ def note_text(item: dict, score: int, detail: dict, advisor: dict | None) -> str
 """
 
 
+def _bibtex_safe(value: str) -> str:
+    """Make a value safe to emit inside a BibTeX field: strip the
+    field delimiters ({, }) and flatten newlines, so untrusted text
+    (a title, an author name, a URL) cannot break out of its field
+    and rewrite the entry's structure. The text stays readable —
+    this is delimiter removal, not encoding."""
+    return (value or "").replace("{", "").replace("}", "") \
+        .replace("\r", " ").replace("\n", " ").strip()
+
+
 def bibtex_entry(item: dict) -> str:
     key = slug_for(item).replace("-", "_")
-    authors = " and ".join(item.get("authors") or ["Unknown"])
-    year = (item.get("published") or "????")[:4]
-    title = (item.get("title") or "").replace("{", "").replace("}", "")
-    return ("@misc{%s,\n"
+    authors = " and ".join(_bibtex_safe(a)
+                           for a in (item.get("authors") or ["Unknown"]))
+    year = _bibtex_safe((item.get("published") or "????")[:4])
+    title = _bibtex_safe(item.get("title") or "")
+    return (f"@misc{{{key},\n"
             f"  title = {{{title}}},\n"
             f"  author = {{{authors}}},\n"
             f"  year = {{{year}}},\n"
-            f"  note = {{{item['id']}}},\n"
-            f"  url = {{{item.get('link') or ''}}}\n"
+            f"  note = {{{_bibtex_safe(item['id'])}}},\n"
+            f"  url = {{{_bibtex_safe(item.get('link') or '')}}}\n"
             "}\n")
 
 
@@ -93,8 +148,15 @@ def _validate_note(path: str):
 
 
 def _validate_bibtex(entry: str, item: dict):
-    if item["id"] not in entry or (item.get("title") or "")[:20] not in entry:
-        raise ValueError("BibTeX entry failed validation (missing id/title)")
+    # Compare against the SANITISED forms — the same forms
+    # bibtex_entry emits. (Checking the raw title here used to make
+    # any title with a brace in its first 20 chars fail validation
+    # even though the entry itself was well-formed.)
+    safe_title = _bibtex_safe(item.get("title") or "")
+    if _bibtex_safe(item["id"]) not in entry:
+        raise ValueError("BibTeX entry failed validation (missing id)")
+    if safe_title and safe_title[:20] not in entry:
+        raise ValueError("BibTeX entry failed validation (missing title)")
 
 
 def archive_item(root: str, item: dict, score: int, detail: dict,
@@ -104,8 +166,7 @@ def archive_item(root: str, item: dict, score: int, detail: dict,
     library = os.path.join(root, "library")
     notes_dir = os.path.join(library, "notes")
     os.makedirs(notes_dir, exist_ok=True)
-    slug = slug_for(item)
-    note_path = os.path.join(notes_dir, f"{slug}.md")
+    note_path = note_path_for(notes_dir, item)
     _atomic_write(note_path, note_text(item, score, detail, advisor))
     _validate_note(note_path)
 

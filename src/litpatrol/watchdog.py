@@ -41,9 +41,13 @@ def verify_integrity(root: str, archive) -> tuple[bool, str]:
     """Check the artifacts behind the counts.
 
     archive: a dedupe.Archive. For every item recorded as archived,
-    library/notes/<slug>.md must exist and library/references.bib
-    must contain its ID. For every item recorded as quarantined,
-    quarantine/<slug>.txt must exist. Returns (ok, message)."""
+    its note file must exist — at the path recorded in the item's
+    provenance when the archive step recorded one (a slug-collision
+    rename lands the note at an alternate path, and THAT is the path
+    that must be checked), else at library/notes/<slug>.md — and
+    library/references.bib must contain its ID. For every item
+    recorded as quarantined, quarantine/<slug>.txt must exist.
+    Returns (ok, message)."""
     problems: list[str] = []
     bib_path = os.path.join(root, "library", "references.bib")
     bib_text = ""
@@ -51,9 +55,13 @@ def verify_integrity(root: str, archive) -> tuple[bool, str]:
         with open(bib_path, encoding="utf-8") as fh:
             bib_text = fh.read()
     for entry in archive.archived_items():
-        slug = slug_for({"id": entry["item_id"],
-                         "title": entry["title_norm"]})
-        note = os.path.join(root, "library", "notes", f"{slug}.md")
+        recorded = (entry.get("provenance") or {}).get("note_path")
+        if recorded:
+            note = os.path.join(root, recorded)
+        else:
+            slug = slug_for({"id": entry["item_id"],
+                             "title": entry["title_norm"]})
+            note = os.path.join(root, "library", "notes", f"{slug}.md")
         if not os.path.exists(note):
             problems.append(f"archived item {entry['item_id']} "
                             f"is missing its note file {note}")

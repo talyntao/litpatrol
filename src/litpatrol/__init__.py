@@ -22,3 +22,10 @@ MAX_ITEMS_PER_SOURCE_PER_RUN = 40
 # (never silently preferred), but a title cannot flood the run's
 # archive with endless revisions — further versions go to a human.
 MAX_VERSIONS_PER_TITLE_PER_RUN = 2
+# Per-item text cap: the title + body fed to normalisation, scoring
+# and the pattern scan is truncated at this many characters. Text
+# past the cap is discarded before any surface (note, brief, review
+# queue, quarantine evidence) can see it — the cap bounds the cost
+# of a single pathological item, it does not scan the tail and then
+# trust it. The truncation is recorded in the item's provenance.
+MAX_ITEM_TEXT_CHARS = 200_000

@@ -65,7 +65,8 @@ class Monitor:
     def _write_html(self):
         counts = self.state["counts"]
         rows = "".join(
-            f"<tr><td>{html.escape(k)}</td><td>{v}</td></tr>"
+            f"<tr><td>{html.escape(k)}</td>"
+            f"<td>{html.escape(str(v))}</td></tr>"
             for k, v in counts.items())
         page = f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
