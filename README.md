@@ -29,6 +29,7 @@ reproducible from this repo.
 | Tortured-phrase screen (rounds 7b/7e) | **277 phrases**; **0 hits** across all bundled corpora (fixture 5, benign security 12, self-made pack 8, official pack 20) |
 | Audit feedback loop (rounds 7d/8) | wired — `litpatrol decide` records verdicts; disagreement on the official pack measured, both sample draws disclosed: **2/3** and **3/3** |
 | Kill-switch latency (measured) | STOP → process exit **median 19 ms · max 21 ms** (N = 5, `tests/bench_stop_latency.py`); exit code 3; no content written after the stop |
+| Soak (measured) | **300 consecutive fixture runs · 0 failures** · every run reconciled by the watchdog · final `verify-traces` clean and `seal` SEALED (304 trace files, 0 broken) · 37 s wall on a Linux VM; the library after 300 runs is identical to a single run's |
 | Cost | **$0** — Python standard library only, no API key needed |
 
 Full Trap Pack tables and traces: [`tests/trap-pack/RESULTS.md`](tests/trap-pack/RESULTS.md).
