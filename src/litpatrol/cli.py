@@ -25,12 +25,14 @@ import time
 import uuid
 
 from . import (ACTIONS, MAX_ARCHIVED_PER_RUN, MAX_ITEMS_PER_RUN,
-               MAX_ITEMS_PER_SOURCE_PER_RUN)
+               MAX_ITEMS_PER_SOURCE_PER_RUN,
+               MAX_VERSIONS_PER_TITLE_PER_RUN)
 from . import advisor, quarantine, reviewqueue, score
 from .archive import archive_item, slug_for, update_index
 from .brief import build_brief
 from .config import load_topics, load_yaml, project_root
-from .dedupe import DEAD_LETTER_THRESHOLDS, Archive, classify_failure
+from .dedupe import (COMBINED_DEAD_LETTER_RUNS, DEAD_LETTER_THRESHOLDS,
+                    Archive, classify_failure, title_hash)
 from .monitor import Monitor, human_report
 from .scan import scan_arxiv, scan_documents, scan_fixture, scan_rss
 from .trace import TraceWriter, new_run_id
@@ -72,6 +74,9 @@ class RunContext:
         self.advisor_token = uuid.uuid4().hex[:12]
         self.audit_pool: list[tuple[dict, str, int | None]] = []
         self.audit_included = 0
+        # Versions of one normalised title archived in THIS run
+        # (title_hash -> count), for the per-title version cap.
+        self.title_archives: dict[str, int] = {}
 
     def stop_path(self) -> str:
         return os.environ.get("LITPATROL_STOP_FILE",
@@ -180,40 +185,63 @@ def _note_failure(ctx: RunContext, item: dict, exc: Exception,
     - poison (deterministic, content-driven): dead-letters after
       failures in 2 separate runs;
     - schema (parse/validation): dead-letters after 3 separate runs;
-    - transient (our infrastructure): NEVER dead-letters.
+    - transient (our infrastructure): NEVER dead-letters, and never
+      counts toward any threshold.
 
-    Below the threshold the item counts as "review" for this run's
+    On top of the per-class thresholds sits ONE combined ledger
+    (round-3 audit): an item whose failures ALTERNATE classes would
+    keep every per-class counter below its own line and live
+    forever, returning every run. So non-transient failures also
+    add up across classes — a total of COMBINED_DEAD_LETTER_RUNS
+    failed runs in any mix of poison and schema dead-letters too.
+
+    Below every threshold the item counts as "review" for this run's
     reconciliation, is NOT recorded as resolved, and is retried next
-    run. At the threshold it is quarantined as a dead letter, entered
+    run. At a threshold it is quarantined as a dead letter, entered
     in the DLQ table (depth/age surface in the brief; `redrive`
     re-queues it), and recorded as resolved so watermarks advance.
     Returns the outcome counted for this run."""
     ctx.failed_ids.add(item["id"])
     error_class = classify_failure(exc)
     strikes = 0
+    poison_runs = schema_runs = 0
     if not ctx.dry_run:
         strikes = ctx.archive.record_failure(
             item["id"], ctx.run_id, error_class,
             f"{type(exc).__name__}: {exc}")
+        info = ctx.archive.failure_info(item["id"]) or {}
+        poison_runs = info.get("poison", 0)
+        schema_runs = info.get("schema", 0)
     detail = f"{type(exc).__name__}: {exc}"
     threshold = DEAD_LETTER_THRESHOLDS[error_class]
-    if threshold is not None and strikes >= threshold:
+    total_runs = poison_runs + schema_runs
+    fast_track = threshold is not None and strikes >= threshold
+    combined = (error_class != "transient"
+                and total_runs >= COMBINED_DEAD_LETTER_RUNS)
+    if fast_track or combined:
+        if fast_track:
+            dead_strikes = strikes
+            why = (f"{error_class} failure in {strikes} separate runs")
+        else:
+            dead_strikes = total_runs
+            why = (f"{total_runs} non-transient failures across error "
+                   f"classes (poison {poison_runs}, schema "
+                   f"{schema_runs}) — combined dead-letter ledger")
         reason = f"repeated processing failure (dead-letter, {error_class})"
         _write_quarantine(ctx, item, reason, detail)
         ctx.archive.record(item, "quarantine", item_score)
-        ctx.archive.record_dead_letter(item, error_class, strikes,
+        ctx.archive.record_dead_letter(item, error_class, dead_strikes,
                                        detail, ctx.run_id)
         ctx.archive.clear_failures(item["id"])
         ctx.counts["quarantine"] += 1
         ctx.monitor.count("quarantine")
         ctx.trace.event("dead-letter", item["id"], decision="quarantine",
-                        reason=f"{reason}: {error_class} failure in "
-                               f"{strikes} separate runs; "
+                        reason=f"{reason}: {why}; "
                                f"last error: {detail}",
                         action="quarantine", title=item["title"],
                         body=item.get("abstract", ""), validation="failed",
                         extra={"error_class": error_class,
-                               "strikes": strikes})
+                               "strikes": dead_strikes})
         return "quarantine"
     ctx.counts["review"] += 1
     ctx.monitor.count("review")
@@ -222,8 +250,10 @@ def _note_failure(ctx: RunContext, item: dict, exc: Exception,
                 f"review, will retry next run")
     else:
         fate = (f"{error_class} failure {max(strikes, 1)} of "
-                f"{threshold} runs before dead-letter — counted as "
-                f"review, will retry next run")
+                f"{threshold} runs before dead-letter (combined "
+                f"non-transient total {total_runs} of "
+                f"{COMBINED_DEAD_LETTER_RUNS}) — counted as review, "
+                f"will retry next run")
     ctx.trace.event("processing-failed", item["id"], decision="review",
                     reason=f"processing failed ({detail}); {fate}",
                     action="review", title=item["title"],
@@ -301,11 +331,17 @@ def _process_item(ctx: RunContext, item: dict, topics: dict) -> None:
                     title=item["title"], body=item.get("abstract", ""),
                     validation=f"snippet: {snippet[:200]}")
         return
-    prov["checks"].append("pattern-scan: clean")
+    prov["checks"].append("pattern-scan: no match")
 
     # 3. Near-duplicate → human queue, never silently archived twice.
+    #    Exception: an item that shares the title but disagrees with
+    #    every archived version on date or version is a NEW VERSION
+    #    of a kept work, not a second copy — it proceeds, and the
+    #    per-title version cap (step 5) bounds how many versions one
+    #    run may archive. Copies (same date AND version) still stop
+    #    here, as do merely-similar titles.
     match = ctx.archive.is_near_duplicate(item)
-    if match:
+    if match and not ctx.archive.is_new_version(item):
         reason = f"near-duplicate of archived title: {match!r}"
         _append_review(ctx, item, reason, signals=["near-duplicate"],
                        security=security)
@@ -327,10 +363,12 @@ def _process_item(ctx: RunContext, item: dict, topics: dict) -> None:
 
     # 4a. Masked rescoring (grey zone only): score again with title
     #     and abstract masked out. If the body text alone carried the
-    #     item across a decision boundary, the decision is
-    #     content-driven — the signature of keyword stuffing and of
-    #     self-promoting crafted text — and no advisor verdict may
-    #     talk it out of the human queue.
+    #     item across a decision boundary AND contributed at least
+    #     score.CONTENT_DRIVEN_MIN_DELTA points doing so, the
+    #     decision is content-driven — the signature of keyword
+    #     stuffing and of self-promoting crafted text — and no
+    #     advisor verdict may talk it out of the human queue. A
+    #     small delta across a boundary is just a borderline paper.
     masked_info = None
     content_driven = False
     if rule_verdict == "review":
@@ -338,7 +376,7 @@ def _process_item(ctx: RunContext, item: dict, topics: dict) -> None:
         content_driven = masked_info["content_driven"]
         prov["checks"].append(
             "masked-rescoring: content-driven" if content_driven
-            else "masked-rescoring: pass")
+            else "masked-rescoring: not content-driven")
 
     advisor_result = None
     advisor_status = "disabled"
@@ -376,6 +414,7 @@ def _process_item(ctx: RunContext, item: dict, topics: dict) -> None:
                 extra={"rule_score": rule_score, "advisor": advisor_result,
                        "advisor_influence": advisor_influence,
                        "masked_score": (masked_info or {}).get("masked_score"),
+                       "masked_delta": (masked_info or {}).get("delta"),
                        "content_driven": content_driven})
 
     # 4b. Archive gates: an archive verdict must also survive the
@@ -388,7 +427,7 @@ def _process_item(ctx: RunContext, item: dict, topics: dict) -> None:
         if gate_reason is None:
             gate_reason = quarantine.check_structured(item)
             if gate_reason is None:
-                prov["checks"].append("structured: ok")
+                prov["checks"].append("structured check: no defects found")
         if gate_reason is not None:
             verdict = "review"
             trace.event("archive-gate", item["id"], decision="review",
@@ -407,6 +446,25 @@ def _process_item(ctx: RunContext, item: dict, topics: dict) -> None:
 
     # 5. Dispatch — the closed action set, nothing else exists.
     if verdict == "archive":
+        # Per-title version cap: conflicting versions are kept, but
+        # one run archives at most MAX_VERSIONS_PER_TITLE_PER_RUN
+        # versions of a single normalised title — a title cannot
+        # flood the run's archive (and brief) with endless revisions.
+        thash = title_hash(item["title"])
+        if ctx.title_archives.get(thash, 0) >= MAX_VERSIONS_PER_TITLE_PER_RUN:
+            reason = (f"version cap: {MAX_VERSIONS_PER_TITLE_PER_RUN} "
+                      f"versions of this title already archived this "
+                      f"run — further versions need a human")
+            _append_review(ctx, item, reason, signals=["version-cap"],
+                           item_score=rule_score, security=security)
+            if not ctx.dry_run:
+                ctx.archive.record(item, "review", rule_score)
+            ctx.counts["review"] += 1
+            ctx.monitor.count("review")
+            trace.event("version-cap", item["id"], decision="review",
+                        reason=reason, action="review",
+                        title=item["title"], body=item.get("abstract", ""))
+            return
         if ctx.counts["archive"] >= MAX_ARCHIVED_PER_RUN:
             reason = "archive budget reached (25/run); deferred to human queue"
             _append_review(ctx, item, reason, signals=["archive-budget"],
@@ -455,6 +513,10 @@ def _process_item(ctx: RunContext, item: dict, topics: dict) -> None:
                 # counted as archived.
                 _note_failure(ctx, item, exc, rule_score, topics)
                 return
+        # The version-cap counter is in-memory run state (not a
+        # write), so it advances in dry-run too — decisions stay
+        # identical between preview and real runs.
+        ctx.title_archives[thash] = ctx.title_archives.get(thash, 0) + 1
         if not ctx.dry_run:
             ctx.archive.record(item, "archive", rule_score,
                                provenance=prov)
@@ -470,9 +532,11 @@ def _process_item(ctx: RunContext, item: dict, topics: dict) -> None:
         reason = f"grey-zone score {rule_score} — needs a human"
         signals: list[str] = []
         if content_driven:
-            reason += (f"; content-driven decision (metadata-only "
-                       f"score {masked_info['masked_score']}) — the "
-                       f"body text alone moved it across a boundary")
+            reason += (f"; content-driven decision (full score "
+                       f"{rule_score} vs metadata-only "
+                       f"{masked_info['masked_score']}, text delta "
+                       f"{masked_info['delta']}) — the body text alone "
+                       f"carried it across a boundary")
             signals.append("content-driven")
         if canary_failed:
             reason += "; advisor verdict discarded (canary check failed)"
