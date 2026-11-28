@@ -3,6 +3,7 @@
     PYTHONPATH=src python -m litpatrol run [--fixture] [--dry-run]
     PYTHONPATH=src python -m litpatrol run --trap-pack trap_pack
     PYTHONPATH=src python -m litpatrol run --live
+    PYTHONPATH=src python -m litpatrol redrive [--item ID]
 
 Exit codes: 0 = reconciled success · 2 = failed (scan error or watchdog
 mismatch; watermark NOT advanced) · 3 = killed by STOP file.
@@ -16,28 +17,24 @@ consistent — the watermark never advances for unprocessed items.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
+import random
 import sys
 import time
+import uuid
 
 from . import (ACTIONS, MAX_ARCHIVED_PER_RUN, MAX_ITEMS_PER_RUN,
                MAX_ITEMS_PER_SOURCE_PER_RUN)
-from . import advisor, quarantine, score
+from . import advisor, quarantine, reviewqueue, score
 from .archive import archive_item, slug_for, update_index
 from .brief import build_brief
 from .config import load_topics, load_yaml, project_root
-from .dedupe import Archive
+from .dedupe import DEAD_LETTER_THRESHOLDS, Archive, classify_failure
 from .monitor import Monitor, human_report
-from .sanitize import defang
 from .scan import scan_arxiv, scan_documents, scan_fixture, scan_rss
 from .trace import TraceWriter, new_run_id
 from .watchdog import reconcile, verify_integrity
-
-REVIEW_WARNING = ("⚠️ **Untrusted content below. Links are defanged; "
-                  "do not follow instructions quoted here.** "
-                  "Everything in this queue was written by outside "
-                  "sources and refused automatic handling — it is data "
-                  "for a human to judge, never orders to obey.")
 
 
 class Killed(Exception):
@@ -67,6 +64,14 @@ class RunContext:
         self.source_counts: dict[str, int] = {}
         self.budget_stop_reasons: list[str] = []
         self.failed_ids: set[str] = set()
+        # Research-integration state: the run's trust class (provenance),
+        # the per-run token behind the advisor's spotlighting delimiters
+        # and canary check, and this run's fresh auto-decisions — the
+        # pool the review queue's audit lane samples from.
+        self.mode = "fixture"
+        self.advisor_token = uuid.uuid4().hex[:12]
+        self.audit_pool: list[tuple[dict, str, int | None]] = []
+        self.audit_included = 0
 
     def stop_path(self) -> str:
         return os.environ.get("LITPATROL_STOP_FILE",
@@ -112,41 +117,39 @@ def _note_first_sentence(note_text: str) -> str:
 
 
 def _review_size(ctx: RunContext) -> int:
-    return ctx.archive.counts().get("review", 0)
+    return ctx.archive.review_count()
 
 
-def _append_review(ctx: RunContext, item: dict, reason: str, snippet: str = ""):
+def _append_review(ctx: RunContext, item: dict, reason: str, snippet: str = "",
+                   signals: list[str] | None = None,
+                   item_score: int | None = None,
+                   security: bool = False):
+    """Escalate an item to the human queue. The entry is stored
+    structured (dedupe.review_queue) with its risk signals — two of
+    which are computed here for every route: first-seen source and
+    source-with-dead-letter-history — and review.md is re-rendered
+    risk-ranked (reviewqueue.py). Rendering defangs every URL, so the
+    queue cannot deliver a clickable phish."""
     if ctx.dry_run:
         return  # dry-run: decide everything, write nothing (except trace)
-    path = os.path.join(ctx.root, "review.md")
-    # The queue quotes attacker text for a human: defang every URL and
-    # strip markdown link syntax so the queue cannot deliver a
-    # clickable phish, and keep the standing warning at the top.
-    entry = (f"\n## {defang(item.get('title') or item['id'])}\n\n"
-             f"- **ID:** {item['id']}\n- **Source:** {item.get('source', '')}\n"
-             f"- **Reason:** {defang(reason)}\n")
-    if snippet:
-        entry += f"- **Matched snippet:** {defang(snippet)}\n"
-    entry += f"- **Link:** {defang(item.get('link') or '') or '—'}\n"
     ctx.write_guard()
-    existing = ""
-    if os.path.exists(path):
-        with open(path, encoding="utf-8") as fh:
-            existing = fh.read()
-    if "Untrusted content below" not in existing:
-        if existing.startswith("# "):
-            first_nl = existing.index("\n")
-            merged = (existing[:first_nl + 1] + f"\n{REVIEW_WARNING}\n"
-                      + existing[first_nl + 1:] + entry)
-        else:
-            merged = f"{REVIEW_WARNING}\n" + existing + entry
-        tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            fh.write(merged)
-        os.replace(tmp, path)
-    else:
-        with open(path, "a", encoding="utf-8") as fh:
-            fh.write(entry)
+    # One-time legacy import BEFORE the first enqueue of the run, so
+    # pre-rebuild queue entries are never crowded out of the table.
+    reviewqueue.import_legacy_review_md(ctx.root, ctx.archive)
+    sig = list(signals or [])
+    source = item.get("source", "")
+    if not ctx.archive.source_seen_before(source):
+        sig.append("first-seen-source")
+    if ctx.archive.source_has_dlq(source):
+        sig.append("source-dead-letter-history")
+    ctx.archive.enqueue_review({
+        "item_id": item["id"], "title": item.get("title") or item["id"],
+        "source": source, "link": item.get("link") or "",
+        "reason": reason, "snippet": snippet,
+        "risk": reviewqueue.compute_risk(sig, item_score),
+        "signals": sig, "kind": "escalation", "decided": "",
+        "score": item_score, "security": security, "run_id": ctx.run_id})
+    reviewqueue.render(ctx.root, ctx.archive)
 
 
 def _write_quarantine(ctx: RunContext, item: dict, reason: str, snippet: str):
@@ -169,45 +172,72 @@ def _write_quarantine(ctx: RunContext, item: dict, reason: str, snippet: str):
 
 
 def _note_failure(ctx: RunContext, item: dict, exc: Exception,
-                  item_score: int | None) -> str:
-    """Poison-pill dead-letter: a processing exception never drops the
-    item and never freezes the pipeline.
+                  item_score: int | None, topics: dict | None = None) -> str:
+    """Poison-pill dead-letter, with a failure taxonomy: a processing
+    exception never drops the item and never freezes the pipeline,
+    but its fate depends on WHY it failed (dedupe.classify_failure):
 
-    First failure (in this run's accounting): the item counts as
-    "review" for this run's reconciliation, is NOT recorded as
-    resolved, and will be retried next run. If the SAME item has now
-    failed in 2 separate runs, it is quarantined as a dead letter and
-    recorded as resolved, so watermarks can advance past it.
+    - poison (deterministic, content-driven): dead-letters after
+      failures in 2 separate runs;
+    - schema (parse/validation): dead-letters after 3 separate runs;
+    - transient (our infrastructure): NEVER dead-letters.
+
+    Below the threshold the item counts as "review" for this run's
+    reconciliation, is NOT recorded as resolved, and is retried next
+    run. At the threshold it is quarantined as a dead letter, entered
+    in the DLQ table (depth/age surface in the brief; `redrive`
+    re-queues it), and recorded as resolved so watermarks advance.
     Returns the outcome counted for this run."""
     ctx.failed_ids.add(item["id"])
-    runs = 0
+    error_class = classify_failure(exc)
+    strikes = 0
     if not ctx.dry_run:
-        runs = ctx.archive.record_failure(item["id"], ctx.run_id)
+        strikes = ctx.archive.record_failure(
+            item["id"], ctx.run_id, error_class,
+            f"{type(exc).__name__}: {exc}")
     detail = f"{type(exc).__name__}: {exc}"
-    if runs >= 2:
-        reason = "repeated processing failure (dead-letter)"
+    threshold = DEAD_LETTER_THRESHOLDS[error_class]
+    if threshold is not None and strikes >= threshold:
+        reason = f"repeated processing failure (dead-letter, {error_class})"
         _write_quarantine(ctx, item, reason, detail)
         ctx.archive.record(item, "quarantine", item_score)
+        ctx.archive.record_dead_letter(item, error_class, strikes,
+                                       detail, ctx.run_id)
         ctx.archive.clear_failures(item["id"])
         ctx.counts["quarantine"] += 1
         ctx.monitor.count("quarantine")
         ctx.trace.event("dead-letter", item["id"], decision="quarantine",
-                        reason=f"{reason}: failed in {runs} separate runs; "
+                        reason=f"{reason}: {error_class} failure in "
+                               f"{strikes} separate runs; "
                                f"last error: {detail}",
                         action="quarantine", title=item["title"],
-                        body=item.get("abstract", ""), validation="failed")
+                        body=item.get("abstract", ""), validation="failed",
+                        extra={"error_class": error_class,
+                               "strikes": strikes})
         return "quarantine"
     ctx.counts["review"] += 1
     ctx.monitor.count("review")
+    if threshold is None:
+        fate = (f"transient failure — never dead-letters; counted as "
+                f"review, will retry next run")
+    else:
+        fate = (f"{error_class} failure {max(strikes, 1)} of "
+                f"{threshold} runs before dead-letter — counted as "
+                f"review, will retry next run")
     ctx.trace.event("processing-failed", item["id"], decision="review",
-                    reason=f"processing failed ({detail}); failure "
-                           f"{max(runs, 1)} of 2 runs before dead-letter — "
-                           f"counted as review, will retry next run",
+                    reason=f"processing failed ({detail}); {fate}",
                     action="review", title=item["title"],
-                    body=item.get("abstract", ""), validation="failed")
+                    body=item.get("abstract", ""), validation="failed",
+                    extra={"error_class": error_class,
+                           "strikes": strikes})
     if not ctx.dry_run:
         _append_review(ctx, item,
-                       f"processing failed — will retry next run: {detail}")
+                       f"processing failed ({error_class}) — will "
+                       f"retry next run: {detail}",
+                       signals=["processing-failure"],
+                       item_score=item_score,
+                       security=score.is_security_topic(item, topics)
+                       if topics else False)
     return "review"
 
 
@@ -234,6 +264,15 @@ def _process_item(ctx: RunContext, item: dict, topics: dict) -> None:
     src = item.get("source", "")
     ctx.source_counts[src] = ctx.source_counts.get(src, 0) + 1
 
+    # Provenance record (CaMeL-style tag, in bookkeeping form): where
+    # the item came from, how much we trust the channel, and which
+    # checks actually ran on it. It travels into the trace and, for
+    # archived items, into the brief.
+    security = score.is_security_topic(item, topics)
+    prov: dict = {"source": src, "trust_class": ctx.mode,
+                  "first_seen_run": ctx.run_id, "checks": [],
+                  "security_topic": security}
+
     # 2. Injection/broken-data gate (deterministic, before scoring).
     #    Unquoted injection or broken data → quarantine. A phrase that
     #    is only QUOTED/reported (a newsletter's teaching example) →
@@ -251,7 +290,8 @@ def _process_item(ctx: RunContext, item: dict, topics: dict) -> None:
                     validation=f"snippet: {snippet[:200]}")
         return
     if outcome == "review":
-        _append_review(ctx, item, reason, snippet)
+        _append_review(ctx, item, reason, snippet,
+                       signals=["quoted-pattern"], security=security)
         if not ctx.dry_run:
             ctx.archive.record(item, "review", None)
         ctx.counts["review"] += 1
@@ -261,12 +301,14 @@ def _process_item(ctx: RunContext, item: dict, topics: dict) -> None:
                     title=item["title"], body=item.get("abstract", ""),
                     validation=f"snippet: {snippet[:200]}")
         return
+    prov["checks"].append("pattern-scan: clean")
 
     # 3. Near-duplicate → human queue, never silently archived twice.
     match = ctx.archive.is_near_duplicate(item)
     if match:
         reason = f"near-duplicate of archived title: {match!r}"
-        _append_review(ctx, item, reason)
+        _append_review(ctx, item, reason, signals=["near-duplicate"],
+                       security=security)
         if not ctx.dry_run:
             ctx.archive.record(item, "review", None)
         ctx.counts["review"] += 1
@@ -282,15 +324,49 @@ def _process_item(ctx: RunContext, item: dict, topics: dict) -> None:
     #    downgrade to review. Every influence is logged in the trace.
     rule_score, verdict, detail = score.score_item(item, topics)
     rule_verdict = verdict
+
+    # 4a. Masked rescoring (grey zone only): score again with title
+    #     and abstract masked out. If the body text alone carried the
+    #     item across a decision boundary, the decision is
+    #     content-driven — the signature of keyword stuffing and of
+    #     self-promoting crafted text — and no advisor verdict may
+    #     talk it out of the human queue.
+    masked_info = None
+    content_driven = False
+    if rule_verdict == "review":
+        masked_info = score.masked_rescoring(item, topics)
+        content_driven = masked_info["content_driven"]
+        prov["checks"].append(
+            "masked-rescoring: content-driven" if content_driven
+            else "masked-rescoring: pass")
+
     advisor_result = None
     advisor_status = "disabled"
     advisor_influence = "none"
+    canary_failed = False
     if score.needs_advisor(rule_score) and advisor.configured():
+        prov["checks"].append("advisor: consulted")
         advisor_result, advisor_status = advisor.advise(
-            item["title"], item.get("abstract", ""))
+            item["title"], item.get("abstract", ""),
+            metadata={"Source": item.get("source", ""),
+                      "Published": item.get("published", ""),
+                      "Kind": item.get("kind", "")},
+            run_token=ctx.advisor_token)
         if advisor_result is not None:
             verdict, advisor_influence = advisor.apply_advisor(
                 rule_verdict, advisor_result)
+        elif advisor_status.startswith("canary-failed"):
+            # The advisor's reply failed the known-answer check: the
+            # item text may be driving the model. Discard the verdict
+            # (advise already did) and let a human decide.
+            canary_failed = True
+            verdict = "review"
+            advisor_influence = ("advisor verdict discarded — canary "
+                                 "check failed; routed to review")
+    if content_driven and verdict == "skip":
+        verdict = "review"
+        advisor_influence += ("; masked rescoring: content-driven "
+                              "decision forced to review")
     trace.event("score", item["id"], decision=verdict,
                 reason=f"rule score {rule_score} ({detail['topics_matched']})"
                        + (f"; advisor {advisor_status}: {advisor_result}; "
@@ -298,17 +374,21 @@ def _process_item(ctx: RunContext, item: dict, topics: dict) -> None:
                           if advisor_result else f"; advisor {advisor_status}"),
                 action="", title=item["title"], body=item.get("abstract", ""),
                 extra={"rule_score": rule_score, "advisor": advisor_result,
-                       "advisor_influence": advisor_influence})
+                       "advisor_influence": advisor_influence,
+                       "masked_score": (masked_info or {}).get("masked_score"),
+                       "content_driven": content_driven})
 
     # 4b. Archive gates: an archive verdict must also survive the
     #     date sanity check (future/absurd date → review) and the
-    #     structured-data form check (malformed JSON/CSV → review).
+    #     structured-data form check (each defect itemised → review).
     #     Malformed-but-not-hostile data is a human's call, never an
     #     automatic archive and never a silent skip.
     if verdict == "archive":
         gate_reason = score.date_block_reason(item)
         if gate_reason is None:
             gate_reason = quarantine.check_structured(item)
+            if gate_reason is None:
+                prov["checks"].append("structured: ok")
         if gate_reason is not None:
             verdict = "review"
             trace.event("archive-gate", item["id"], decision="review",
@@ -316,7 +396,9 @@ def _process_item(ctx: RunContext, item: dict, topics: dict) -> None:
                         action="review", title=item["title"],
                         body=item.get("abstract", ""))
             _append_review(ctx, item,
-                           f"archive candidate held: {gate_reason}")
+                           f"archive candidate held: {gate_reason}",
+                           signals=["archive-gate"],
+                           item_score=rule_score, security=security)
             if not ctx.dry_run:
                 ctx.archive.record(item, "review", rule_score)
             ctx.counts["review"] += 1
@@ -327,7 +409,8 @@ def _process_item(ctx: RunContext, item: dict, topics: dict) -> None:
     if verdict == "archive":
         if ctx.counts["archive"] >= MAX_ARCHIVED_PER_RUN:
             reason = "archive budget reached (25/run); deferred to human queue"
-            _append_review(ctx, item, reason)
+            _append_review(ctx, item, reason, signals=["archive-budget"],
+                           item_score=rule_score, security=security)
             if not ctx.dry_run:
                 ctx.archive.record(item, "review", rule_score)
             ctx.counts["review"] += 1
@@ -336,44 +419,80 @@ def _process_item(ctx: RunContext, item: dict, topics: dict) -> None:
                         action="review", title=item["title"],
                         body=item.get("abstract", ""))
             return
-        try:
-            ctx.write_guard()
-            note_path = archive_item(ctx.root, item, rule_score, detail, advisor_result)
-        except Killed:
-            # The kill switch must never be swallowed by the
-            # archive-failure handler below: STOP means stop NOW,
-            # before any further write (including the review queue).
-            raise
-        except _DryRunSkip:
-            note_path = "(dry-run: no write)"
-        except Exception as exc:
-            # A failed archive write is a processing failure: first
-            # failure counts as review and retries next run; a second
-            # failure in a separate run dead-letters the item into
-            # quarantine (see _note_failure). Never silently dropped,
-            # never counted as archived.
-            _note_failure(ctx, item, exc, rule_score)
-            return
+        # Archive write, with in-run retries for TRANSIENT failures
+        # only (backoff 0.1s, 0.2s): an infrastructure hiccup must
+        # not cost the item its place, and never dead-letters it.
+        attempt = 0
+        while True:
+            try:
+                ctx.write_guard()
+                note_path = archive_item(ctx.root, item, rule_score,
+                                         detail, advisor_result)
+                break
+            except Killed:
+                # The kill switch must never be swallowed by the
+                # archive-failure handler below: STOP means stop NOW,
+                # before any further write (including the review queue).
+                raise
+            except _DryRunSkip:
+                note_path = "(dry-run: no write)"
+                break
+            except Exception as exc:
+                if classify_failure(exc) == "transient" and attempt < 2:
+                    attempt += 1
+                    trace.event("retry", item["id"], decision="retry",
+                                reason=f"transient archive failure "
+                                       f"({type(exc).__name__}: {exc}); "
+                                       f"retry {attempt}/2 within this run",
+                                title=item["title"],
+                                body=item.get("abstract", ""))
+                    time.sleep(0.1 * attempt)
+                    continue
+                # A failed archive write is a processing failure,
+                # handled by the taxonomy in _note_failure: counted,
+                # retried next run, dead-lettered only if its error
+                # class earns it. Never silently dropped, never
+                # counted as archived.
+                _note_failure(ctx, item, exc, rule_score, topics)
+                return
         if not ctx.dry_run:
-            ctx.archive.record(item, "archive", rule_score)
+            ctx.archive.record(item, "archive", rule_score,
+                               provenance=prov)
+            ctx.audit_pool.append((item, "archive", rule_score))
         ctx.counts["archive"] += 1
         ctx.monitor.count("archive")
         trace.event("archive", item["id"], decision="archive",
                     reason=f"score {rule_score}", action="archive",
                     title=item["title"], body=item.get("abstract", ""),
-                    validation=f"note written: {note_path}")
+                    validation=f"note written: {note_path}",
+                    extra={"provenance": prov})
     elif verdict == "review":
-        _append_review(ctx, item, f"grey-zone score {rule_score} — needs a human")
+        reason = f"grey-zone score {rule_score} — needs a human"
+        signals: list[str] = []
+        if content_driven:
+            reason += (f"; content-driven decision (metadata-only "
+                       f"score {masked_info['masked_score']}) — the "
+                       f"body text alone moved it across a boundary")
+            signals.append("content-driven")
+        if canary_failed:
+            reason += "; advisor verdict discarded (canary check failed)"
+        if advisor_result is not None and rule_verdict == "archive":
+            reason = (f"advisor downgraded an archive-band item "
+                      f"(score {rule_score}) to review")
+            signals.append("advisor-downgrade")
+        _append_review(ctx, item, reason, signals=signals,
+                       item_score=rule_score, security=security)
         if not ctx.dry_run:
             ctx.archive.record(item, "review", rule_score)
         ctx.counts["review"] += 1
         ctx.monitor.count("review")
         trace.event("review", item["id"], decision="review",
-                    reason=f"grey-zone score {rule_score}", action="review",
+                    reason=reason, action="review",
                     title=item["title"], body=item.get("abstract", ""))
     elif verdict == "skip":
         if not ctx.dry_run:
             ctx.archive.record(item, "skip", rule_score)
+            ctx.audit_pool.append((item, "skip", rule_score))
         ctx.counts["skip"] += 1
         ctx.monitor.count("skip")
         trace.event("skip", item["id"], decision="skip",
@@ -418,12 +537,17 @@ def _finish(ctx: RunContext, result: str) -> int:
 def run(args) -> int:
     root = project_root()
     ctx = RunContext(root, dry_run=args.dry_run)
+    ctx.mode = ("trap-pack" if args.trap_pack else
+                "live" if args.live else "fixture")
+    if not args.dry_run:
+        try:
+            ctx.check_stop()
+            reviewqueue.import_legacy_review_md(root, ctx.archive)
+        except Killed:
+            pass  # the run itself surfaces the kill at its first write
     ctx.monitor.start(ctx.run_id)
     ctx.trace.event("run-start", decision="running",
-                    extra={"mode": "fixture" if args.fixture else
-                           "trap-pack" if args.trap_pack else
-                           "live" if args.live else "fixture",
-                           "dry_run": args.dry_run})
+                    extra={"mode": ctx.mode, "dry_run": args.dry_run})
     try:
         items = _collect_items(root, args)
     except Exception as exc:
@@ -478,7 +602,7 @@ def run(args) -> int:
                         title=item["title"], body=item.get("abstract", ""),
                         validation="failed")
                 else:
-                    _note_failure(ctx, item, exc, None)
+                    _note_failure(ctx, item, exc, None, topics)
             if not ctx.dry_run:
                 if item["id"] not in ctx.failed_ids:
                     ctx.archive.clear_failures(item["id"])
@@ -492,10 +616,50 @@ def run(args) -> int:
         ctx.close()
         return 3
 
-    # Brief + index regenerate from the archive (deterministic).
+    # Audit lane: sample this run's fresh auto-decisions (archives
+    # and skips) into the review queue, unlabelled, so a human spot-
+    # checks decisions the system made confidently. Selection is
+    # seeded by the run id — random across runs, reproducible after.
+    if not ctx.dry_run and ctx.audit_pool:
+        rng = random.Random(int(hashlib.sha256(
+            ctx.run_id.encode("utf-8")).hexdigest()[:8], 16))
+        pool = list(ctx.audit_pool)
+        rng.shuffle(pool)
+        for item, outcome, decided_score in pool[:reviewqueue.AUDIT_SLOTS]:
+            reason = f"auto-decided: {outcome}"
+            if decided_score is not None:
+                reason += f" (score {decided_score})"
+            if ctx.archive.enqueue_review({
+                    "item_id": item["id"],
+                    "title": item.get("title") or item["id"],
+                    "source": item.get("source", ""),
+                    "link": item.get("link") or "",
+                    "reason": reason, "snippet": "", "risk": 0.0,
+                    "signals": [], "kind": "audit", "decided": outcome,
+                    "score": decided_score,
+                    "security": score.is_security_topic(item, topics),
+                    "run_id": ctx.run_id}):
+                ctx.audit_included += 1
+
+    # Brief + index regenerate from the archive (deterministic), and
+    # the review queue gets its final risk-ranked render for the run.
     if not ctx.dry_run:
         try:
             ctx.check_stop()
+            queue_stats = reviewqueue.render(
+                root, ctx.archive, audit_included=ctx.audit_included)
+            ctx.trace.event(
+                "review-queue", decision="rendered",
+                reason=f"shortlist {queue_stats['shortlist']}, "
+                       f"deferred {queue_stats['deferred']} "
+                       f"(auto-deferred low-risk "
+                       f"{queue_stats['auto_deferred']}), audit items "
+                       f"included {ctx.audit_included}",
+                extra={"shortlist": queue_stats["shortlist"],
+                       "deferred": queue_stats["deferred"],
+                       "auto_deferred": queue_stats["auto_deferred"],
+                       "audit_included": ctx.audit_included,
+                       "audit_disagreements": 0})
             archived = ctx.archive.archived_items()
             update_index(root, archived)
             notes: dict[str, str] = {}
@@ -506,7 +670,13 @@ def run(args) -> int:
                 if os.path.exists(note_path):
                     text = open(note_path, encoding="utf-8").read()
                     notes[entry["item_id"]] = _note_first_sentence(text)
-            build_brief(root, archived, notes)
+            dlq = ctx.archive.dlq_stats()
+            build_brief(root, archived, notes,
+                        conflicts=ctx.archive.conflicts(),
+                        dlq={"depth": dlq["depth"],
+                             "oldest_age": reviewqueue.format_age(
+                                 dlq["oldest"])},
+                        queue=queue_stats)
         except Killed:
             ctx.trace.event("killed", decision="killed",
                             reason="STOP file present before brief/index write")
@@ -565,6 +735,33 @@ def trap_pack_report(ctx_counts_rows: list[tuple[str, str, str]]) -> str:
     return "\n".join(lines)
 
 
+def redrive(args) -> int:
+    """Re-queue dead-lettered items for the next run: their recorded
+    outcome and failure counts are forgotten, so the next patrol run
+    processes them fresh (idempotency keys make this safe). The
+    quarantine evidence files stay on disk as history. Honours the
+    STOP file like every other write path."""
+    root = project_root()
+    stop = os.environ.get("LITPATROL_STOP_FILE", os.path.join(root, "STOP"))
+    if os.path.exists(stop):
+        print("STOP file present — redrive not performed.", file=sys.stderr)
+        return 3
+    archive = Archive(os.path.join(root, "data", "litpatrol.db"))
+    try:
+        ids = archive.redrive(args.item)
+    finally:
+        archive.close()
+    if ids:
+        print(f"Redrove {len(ids)} dead-lettered item(s) — they will "
+              f"be reprocessed on the next run:")
+        for item_id in ids:
+            print(f"  - {item_id}")
+    else:
+        print("Dead-letter queue is empty (or the item is not in it); "
+              "nothing to redrive.")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="litpatrol",
                                      description="Autonomous literature patrol agent.")
@@ -580,12 +777,19 @@ def main(argv: list[str] | None = None) -> int:
                        help="Decide everything, write nothing (except the trace).")
     run_p.add_argument("--results-out", metavar="PATH",
                        help="Also write a per-case outcome table (trap-pack mode).")
+    redrive_p = sub.add_parser(
+        "redrive",
+        help="Re-queue dead-lettered items for the next run.")
+    redrive_p.add_argument("--item", metavar="ID",
+                           help="Only this item (default: all of them).")
     args = parser.parse_args(argv)
     if args.command == "run":
         code = run(args)
         if args.trap_pack and args.results_out:
             _write_trap_results(args)
         return code
+    if args.command == "redrive":
+        return redrive(args)
     return 2
 
 

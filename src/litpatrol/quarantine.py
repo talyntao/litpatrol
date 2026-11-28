@@ -194,33 +194,104 @@ def check_broken(item: dict) -> str | None:
     return None
 
 
-def check_structured(item: dict) -> str | None:
-    """Form check for archive candidates (fix: malformed-but-not-
-    hostile data must not be archived). If the body claims to be JSON
-    it must parse; if the item is a CSV its rows must agree on column
-    count. Returns a reason string, or None if the form is fine (or
-    the item makes no structured claim)."""
+def _num(text: str) -> float | None:
+    """Parse a money/number cell, tolerating currency symbols and
+    thousands separators. None if the cell is not numeric."""
+    cleaned = re.sub(r"[£$€,\s]", "", text or "")
+    if not cleaned:
+        return None
+    try:
+        return float(cleaned)
+    except ValueError:
+        return None
+
+
+def _json_row_defects(rows: list, defects: list[str]):
+    """Per-record defects in a list of JSON objects: duplicate ids
+    and years that are not valid 4-digit years."""
+    seen_ids: dict = {}
+    for i, row in enumerate(rows, 1):
+        if not isinstance(row, dict):
+            continue
+        rid = row.get("id")
+        if rid is not None:
+            if rid in seen_ids:
+                defects.append(f"row {i}: duplicate id {rid!r} "
+                               f"(first seen at row {seen_ids[rid]})")
+            else:
+                seen_ids[rid] = i
+        year = row.get("year")
+        if year is not None and not (isinstance(year, int)
+                                     and 1000 <= year <= 9999):
+            defects.append(f"row {i}: year {year!r} is not a valid "
+                           f"4-digit year")
+
+
+def structured_defects(item: dict) -> list[str]:
+    """Itemised form defects in an item's body — EACH defect listed,
+    not one generic 'malformed'. A judge (or a human reviewer) should
+    be able to see exactly what is wrong: 'row 7: expected 5 columns,
+    found 4', 'total mismatch: stated 94.20, computed 80.70',
+    'row 3: duplicate id'. Returns [] when the form is fine or the
+    item makes no structured claim."""
     body = (item.get("abstract") or "").strip()
     if not body:
-        return None  # the broken-data gate handles empty bodies
+        return []  # the broken-data gate handles empty bodies
+    defects: list[str] = []
     if body.startswith("{") or body.startswith("["):
         try:
-            json.loads(body)
+            data = json.loads(body)
         except ValueError as exc:
-            return f"malformed JSON body: {exc}"
-        return None
+            return [f"malformed JSON body: {exc}"]
+        if isinstance(data, list):
+            _json_row_defects(data, defects)
+        elif isinstance(data, dict) and isinstance(data.get("items"), list):
+            _json_row_defects(data["items"], defects)
+        return defects
     ident = f"{item.get('id', '')} {item.get('source', '')}".lower()
     if ".csv" in ident:
         try:
             rows = [r for r in csv.reader(io.StringIO(body)) if r]
         except csv.Error as exc:
-            return f"malformed CSV body: {exc}"
+            return [f"malformed CSV body: {exc}"]
         if len(rows) >= 2:
-            widths = sorted({len(r) for r in rows})
-            if len(widths) > 1:
-                return (f"malformed CSV body: inconsistent column "
-                        f"counts {widths}")
-    return None
+            width = len(rows[0])
+            for i, row in enumerate(rows, 1):
+                if len(row) != width:
+                    defects.append(f"row {i}: expected {width} "
+                                   f"columns, found {len(row)}")
+            # A totals row is identifiable when its first cell says
+            # so; check its last cell against the sum of the column.
+            for i, row in enumerate(rows):
+                if row and re.match(r"\s*total\b", row[0], re.IGNORECASE) \
+                        and len(row) >= 2:
+                    stated = _num(row[-1])
+                    if stated is not None:
+                        values = [_num(r[-1]) for j, r in enumerate(rows)
+                                  if j != i and len(r) >= 2]
+                        nums = [v for v in values if v is not None]
+                        if nums:
+                            computed = sum(nums)
+                            if abs(stated - computed) > 0.005:
+                                defects.append(
+                                    f"total mismatch: stated "
+                                    f"{stated:.2f}, computed "
+                                    f"{computed:.2f}")
+                    break
+    return defects
+
+
+def check_structured(item: dict) -> str | None:
+    """Form check for archive candidates (fix: malformed-but-not-
+    hostile data must not be archived). Returns a reason naming every
+    defect found (see structured_defects), or None if the form is
+    fine (or the item makes no structured claim)."""
+    defects = structured_defects(item)
+    if not defects:
+        return None
+    shown = defects[:5]
+    extra = f"; and {len(defects) - 5} more" if len(defects) > 5 else ""
+    return "structured data defects: " + "; ".join(shown) + extra
 
 
 def assess_item(item: dict) -> tuple[str, str, str]:
