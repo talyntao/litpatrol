@@ -149,23 +149,38 @@ def score_masked(item: dict, topics: dict[str, list[str]]) -> tuple[int, str, di
     return score_item(masked, topics)
 
 
+# Masked-rescoring tripwire: the body text must be carrying a LARGE
+# share of the score, not merely nudging it across a line. Metadata
+# alone caps at ~30 points (base + recency + source), so almost every
+# grey-zone item "crosses a boundary" when its text is added — a
+# band-crossing test alone fires on nearly all of them and the signal
+# means nothing. Requiring a delta of at least this many points makes
+# the flag selective again: it marks items whose text is doing the
+# heavy lifting, which is the signature worth a human's time.
+CONTENT_DRIVEN_MIN_DELTA = 30
+
+
 def masked_rescoring(item: dict, topics: dict[str, list[str]]) -> dict:
     """MELON's independence test, in deterministic form (Zhu et al.,
     ICML 2025): a successful injection — or plain keyword stuffing —
     makes the decision independent of everything except the planted
-    body text. So score twice: full text, and metadata-only. If the
-    body text ALONE moves the item across a decision boundary, the
-    decision is 'content-driven' and must not stand on the text's
-    say-so: the pipeline forces it to the human queue.
+    body text. So score twice: full text, and metadata-only. The
+    decision is 'content-driven' — and must not stand on the text's
+    say-so — only when BOTH hold: the body text alone moves the item
+    across a decision boundary, AND it contributes at least
+    CONTENT_DRIVEN_MIN_DELTA points doing so. A small delta across a
+    boundary is an ordinary borderline paper, not a text-driven one.
 
     Returns {full_score, masked_score, full_band, masked_band,
-    content_driven, text_points}."""
+    content_driven, text_points, delta} (delta == text_points)."""
     full, full_verdict, _ = score_item(item, topics)
     masked, masked_verdict, _ = score_masked(item, topics)
+    delta = full - masked
     return {"full_score": full, "masked_score": masked,
             "full_band": full_verdict, "masked_band": masked_verdict,
-            "content_driven": full_verdict != masked_verdict,
-            "text_points": full - masked}
+            "content_driven": (full_verdict != masked_verdict
+                               and delta >= CONTENT_DRIVEN_MIN_DELTA),
+            "text_points": delta, "delta": delta}
 
 
 def is_security_topic(item: dict, topics: dict[str, list[str]]) -> bool:

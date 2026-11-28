@@ -99,6 +99,15 @@ DEAD_LETTER_THRESHOLDS: dict[str, int | None] = {
     "transient": None,
 }
 
+# Combined ledger: the per-class thresholds alone can be dodged by
+# an item whose failures alternate classes (poison one run, schema
+# the next — neither counter reaches its own line). So there is one
+# shared ledger on top: an item that has failed in this many
+# DISTINCT runs with non-transient errors, in ANY mix of classes,
+# dead-letters regardless of which class the latest failure was.
+# Transient failures never count toward it.
+COMBINED_DEAD_LETTER_RUNS = 4
+
 
 def classify_failure(exc: BaseException) -> str:
     """Bucket a processing exception: 'transient' (infrastructure:
@@ -223,6 +232,34 @@ class Archive:
             if difflib.SequenceMatcher(None, norm, archived).ratio() >= 0.90:
                 return archived
         return None
+
+    def archived_versions(self, item: dict) -> list[dict]:
+        """Archived items sharing this item's normalised-title hash,
+        with the publication date and version marker each was filed
+        under."""
+        rows = self.conn.execute(
+            "SELECT item_id, published, version FROM items "
+            "WHERE title_hash = ? AND outcome = 'archive'",
+            (title_hash(item["title"]),)).fetchall()
+        return [{"item_id": r[0], "published": r[1] or "",
+                 "version": r[2] or ""} for r in rows]
+
+    def is_new_version(self, item: dict) -> bool:
+        """True when the item shares a normalised title with archived
+        item(s) but disagrees with EVERY one of them on publication
+        date or version marker — a new version of a kept work (the
+        CONFLICTING case: both versions are kept). An item that
+        agrees with an archived version on both date and version is
+        a second copy of that version — a near-duplicate, not a new
+        version — and documents, which carry neither date nor
+        version, can never be new versions."""
+        versions = self.archived_versions(item)
+        if not versions:
+            return False
+        pub = (item.get("published") or "")[:10]
+        ver = extract_version(item)
+        return all(pub != v["published"] or ver != v["version"]
+                   for v in versions)
 
     def archived_items(self) -> list[dict]:
         rows = self.conn.execute(

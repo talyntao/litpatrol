@@ -17,3 +17,8 @@ MAX_ITEMS_PER_RUN = 100
 # after 40 items from one source in a run, the rest are deferred —
 # unprocessed, unrecorded, picked up next run.
 MAX_ITEMS_PER_SOURCE_PER_RUN = 40
+# Version cap: at most this many versions of one normalised title
+# may be archived in a single run. Conflicting versions are kept
+# (never silently preferred), but a title cannot flood the run's
+# archive with endless revisions — further versions go to a human.
+MAX_VERSIONS_PER_TITLE_PER_RUN = 2

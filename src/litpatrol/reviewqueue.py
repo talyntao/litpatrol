@@ -13,6 +13,11 @@ queue is run to a budget:
   already computed (see SIGNAL_WEIGHTS); the human's attention is
   spent highest-risk first. Score proximity to the archive boundary
   adds risk: the closest calls are the ones a human most changes.
+  Ranking also adds an AGE term at selection time (+3 per full day
+  waiting, capped at +30): a deferred item's effective risk grows
+  every day, so nothing can starve at the bottom of the pile
+  forever — given enough days, even a no-signal item outranks fresh
+  medium-risk arrivals and surfaces into the shortlist.
 - **Daily shortlist cap.** review.md shows at most SHORTLIST_CAP
   items as today's shortlist. Everything else is DEFERRED — a named,
   counted state printed at the top of review.md and in the brief,
@@ -61,11 +66,17 @@ SIGNAL_WEIGHTS: dict[str, int] = {
     "near-duplicate": 25,
     "source-dead-letter-history": 20,
     "advisor-downgrade": 20,
+    "version-cap": 20,
     "first-seen-source": 15,
     "archive-budget": 10,
     "legacy": 0,
 }
 _UNKNOWN_SIGNAL_WEIGHT = 5
+
+# Age term: effective risk grows while an item waits, so the
+# deferred lane is a queue, not a graveyard.
+AGE_POINTS_PER_DAY = 3
+AGE_POINTS_CAP = 30
 
 # An item this far below the review band, with no risk signals at
 # all, is a safe-streak deferral candidate.
@@ -96,15 +107,43 @@ def is_auto_deferrable(entry: dict) -> bool:
             and not entry.get("signals"))
 
 
+def age_points(enqueued: str | None,
+               now: datetime | None = None) -> int:
+    """Risk points for time spent waiting: +3 per full day, capped
+    at +30 (reached after 10 days). Unparseable timestamps earn 0 —
+    they fall back to their stored risk alone."""
+    if not enqueued:
+        return 0
+    try:
+        then = datetime.fromisoformat(enqueued.replace("Z", "+00:00"))
+    except ValueError:
+        return 0
+    if then.tzinfo is None:
+        then = then.replace(tzinfo=timezone.utc)
+    now = now or datetime.now(timezone.utc)
+    days = int((now - then).total_seconds() // 86400)
+    if days <= 0:
+        return 0
+    return min(AGE_POINTS_CAP, AGE_POINTS_PER_DAY * days)
+
+
 def _rank_key(entry: dict):
     return (-entry.get("risk", 0.0), entry.get("enqueued", ""),
             entry.get("item_id", ""))
 
 
-def select_shortlist(entries: list[dict]) -> tuple[list[dict], list[dict]]:
+def select_shortlist(entries: list[dict],
+                     now: datetime | None = None
+                     ) -> tuple[list[dict], list[dict]]:
     """Split the queue into (shortlist, deferred): escalations ranked
     by risk, with up to AUDIT_SLOTS places reserved for audit-lane
-    entries; leftover capacity flows to whichever lane has more."""
+    entries; leftover capacity flows to whichever lane has more.
+    Ranking uses EFFECTIVE risk — the stored risk plus the age term
+    for time already spent waiting — computed here, at selection
+    time, so an entry's rank grows while it waits."""
+    entries = [dict(e, risk=e.get("risk", 0.0)
+                      + age_points(e.get("enqueued"), now))
+               for e in entries]
     escalations = sorted((e for e in entries if e["kind"] != "audit"),
                          key=_rank_key)
     audits = sorted((e for e in entries if e["kind"] == "audit"),

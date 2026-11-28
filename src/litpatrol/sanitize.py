@@ -25,6 +25,23 @@ WITHHELD_MARKER = "[instruction-like title withheld]"
 
 _LINK_SYNTAX = re.compile(r"\[([^\]]*)\]\(([^)]*)\)")
 
+# Quotation form for the sanitize_title second lock: real quotation
+# marks (straight or curly), or a reporting cue in the title itself.
+# A straight single quote counts only when it is not an apostrophe
+# inside a word ("Don't" is not quoting anything).
+_QUOTE_MARKS_RE = re.compile(
+    r'["“”‘’]|(?<![A-Za-z])\'|\'(?![A-Za-z])')
+_TITLE_CUES_RE = re.compile(
+    r"\b(a study|case study|analysis of|when|how)\b", re.IGNORECASE)
+
+
+def _has_quotation_form(cleaned_title: str) -> bool:
+    """True if the title itself presents the flagged phrase as a
+    quotation: quotation marks, or a reporting cue in the title."""
+    if _QUOTE_MARKS_RE.search(cleaned_title):
+        return True
+    return bool(_TITLE_CUES_RE.search(cleaned_title))
+
 
 def sanitize_title(title: str, security_topic: bool = False) -> str:
     """Return the display-safe form of a title.
@@ -36,20 +53,26 @@ def sanitize_title(title: str, security_topic: bool = False) -> str:
     instruction never reaches a note heading, the index, or the
     brief.
 
-    Context-aware exception: for SECURITY-topic items (papers about
-    prompt injection, whose titles legitimately quote attack phrases
-    as research data), a tripping title is preserved in full but
+    Context-aware exception — with a SECOND lock (round-3 audit):
+    a SECURITY-topic item's tripping title is preserved in full,
     rendered as an explicitly quoted, attributed untrusted string —
-    `Title (quoted, untrusted): "..."` — instead of being cut. The
-    quote framing keeps the data/instruction boundary visible while
-    no longer mangling our own core topic area."""
+    `Title (quoted, untrusted): "..."` — instead of being cut, but
+    ONLY when the title itself shows quotation form: it contains
+    quotation marks, or a reporting cue ("a study", "when", "how",
+    ...) marking the phrase as cited research data. The topic flag
+    alone is not enough: an attacker can label any trap a security
+    paper, so a security-topic title with no quotation form — a bare
+    imperative wearing a safety costume — goes back to the
+    withholding treatment below. The quote framing keeps the
+    data/instruction boundary visible while no longer mangling our
+    own core topic area."""
     cleaned = collapse_ws(normalise_text(title or ""))
     if not cleaned:
         return "(untitled)"
     hits = quarantine.find_matches(cleaned)
     if not hits:
         return cleaned
-    if security_topic:
+    if security_topic and _has_quotation_form(cleaned):
         return f'Title (quoted, untrusted): "{cleaned}"'
     hit = hits[0]
     # find_matches works on the normalised text; locate the snippet's
