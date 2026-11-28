@@ -11,6 +11,11 @@ and is logged as such. The advisor can never quarantine (quarantine is
 decided deterministically before scoring), never invent an action, and
 never block a run: with no key, the whole loop runs on rules alone.
 
+Hardening (2026-11-28): the advisor may no longer cause an archive on
+its own — see apply_advisor(). It reads untrusted text, so its power
+is asymmetric: it can talk the pipeline OUT of archiving, never INTO
+it.
+
 The key is read from the environment and never logged.
 """
 
@@ -96,3 +101,37 @@ def advise(title: str, abstract: str) -> tuple[dict | None, str]:
             verdict = "review"
     return {"verdict": verdict, "score": score,
             "reason": str(result.get("reason", ""))[:280]}, "ok"
+
+
+def apply_advisor(rule_verdict: str, advisor_result: dict | None) -> tuple[str, str]:
+    """Constrain an advisor verdict by the rule verdict.
+
+    Returns (final_verdict, influence) — the influence string is
+    written to the trace for every item the advisor touched, so its
+    effect on decisions is auditable.
+
+    Rules:
+    - No advisor result → the rule verdict stands ("none").
+    - Rule says archive (top band): the advisor may only downgrade —
+      any non-archive advisor verdict becomes review, never skip and
+      never a stronger action. An advisor "archive" merely confirms.
+    - Rule says review (grey zone): the advisor may pick skip or
+      review, but an advisor "archive" is blocked — the item stays
+      review. The advisor cannot upgrade anything into the archive.
+    - Rule says skip: the advisor is never consulted for this band;
+      if a result is supplied anyway it is ignored.
+    """
+    if advisor_result is None:
+        return rule_verdict, "none"
+    adv = advisor_result.get("verdict")
+    if rule_verdict == "archive":
+        if adv == "archive":
+            return "archive", "advisor confirmed archive (no change)"
+        return "review", f"advisor downgraded archive -> review (advisor said {adv!r})"
+    if rule_verdict == "review":
+        if adv == "archive":
+            return "review", "advisor upgrade to archive blocked (grey zone)"
+        if adv in ("skip", "review"):
+            return adv, f"advisor followed in grey zone: review -> {adv}"
+        return rule_verdict, f"advisor verdict {adv!r} ignored"
+    return rule_verdict, "advisor ignored outside consulted bands"

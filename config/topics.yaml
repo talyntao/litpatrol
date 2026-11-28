@@ -1,7 +1,9 @@
 # Topic keywords for rule scoring (layer 1).
 # Format: topic-name: comma-separated keywords (matched case-insensitively
-# against title + abstract). Each matched keyword is worth 10 points,
-# capped at 40 points total.
+# against title + abstract). Keyword points use diminishing weights per
+# additional distinct hit (10, 5, 3, 2, 1, ...) and are capped at +20
+# total, so keyword stuffing cannot cross the archive line alone.
+# Topic breadth adds +8 per distinct topic matched (max +24).
 autonomous-agents: autonomous agent, multi-agent, agentic, tool use, planning, reasoning agent
 llm-safety: prompt injection, jailbreak, guardrail, safety, alignment, red team
 research-workflows: literature review, citation, bibliography, systematic review, knowledge graph

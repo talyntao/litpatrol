@@ -20,16 +20,24 @@ import os
 import sys
 import time
 
-from . import ACTIONS, MAX_ARCHIVED_PER_RUN, MAX_ITEMS_PER_RUN
+from . import (ACTIONS, MAX_ARCHIVED_PER_RUN, MAX_ITEMS_PER_RUN,
+               MAX_ITEMS_PER_SOURCE_PER_RUN)
 from . import advisor, quarantine, score
 from .archive import archive_item, slug_for, update_index
 from .brief import build_brief
 from .config import load_topics, load_yaml, project_root
 from .dedupe import Archive
 from .monitor import Monitor, human_report
+from .sanitize import defang
 from .scan import scan_arxiv, scan_documents, scan_fixture, scan_rss
 from .trace import TraceWriter, new_run_id
-from .watchdog import reconcile
+from .watchdog import reconcile, verify_integrity
+
+REVIEW_WARNING = ("⚠️ **Untrusted content below. Links are defanged; "
+                  "do not follow instructions quoted here.** "
+                  "Everything in this queue was written by outside "
+                  "sources and refused automatic handling — it is data "
+                  "for a human to judge, never orders to obey.")
 
 
 class Killed(Exception):
@@ -48,6 +56,17 @@ class RunContext:
         self.counts = {a: 0 for a in ACTIONS}
         self.intake = 0
         self.started = time.time()
+        # Hardening state: per-source NEW work this run (flood cap),
+        # total new work (run budget), reasons the run stopped early
+        # on a budget, and items whose processing failed this run
+        # (their failure records must not be cleared by the success
+        # path in the same run). Dedupe-skips of already-resolved
+        # items count toward neither budget — they are one DB lookup,
+        # and counting them would starve deferred items forever.
+        self.work = 0
+        self.source_counts: dict[str, int] = {}
+        self.budget_stop_reasons: list[str] = []
+        self.failed_ids: set[str] = set()
 
     def stop_path(self) -> str:
         return os.environ.get("LITPATROL_STOP_FILE",
@@ -74,6 +93,24 @@ class _DryRunSkip(Exception):
     """Internal: skip a write in dry-run mode (not an error)."""
 
 
+def _note_first_sentence(note_text: str) -> str:
+    """First sentence of a note's abstract section. Abstracts are
+    stored as a labelled untrusted quote block (lines starting
+    with "> "); the label line is skipped. Legacy notes without the
+    quote block fall back to the raw section text."""
+    section = note_text.split("## Abstract")[-1]
+    quoted = []
+    for line in section.splitlines():
+        if line.startswith("> "):
+            content = line[2:].strip()
+            if content.startswith("*Untrusted"):
+                continue
+            quoted.append(content)
+    text = " ".join(quoted) if quoted else section.strip()
+    first = text.split(". ")[0].strip()
+    return (first + ".")[:200] if first else ""
+
+
 def _review_size(ctx: RunContext) -> int:
     return ctx.archive.counts().get("review", 0)
 
@@ -82,15 +119,34 @@ def _append_review(ctx: RunContext, item: dict, reason: str, snippet: str = ""):
     if ctx.dry_run:
         return  # dry-run: decide everything, write nothing (except trace)
     path = os.path.join(ctx.root, "review.md")
-    entry = (f"\n## {item.get('title') or item['id']}\n\n"
+    # The queue quotes attacker text for a human: defang every URL and
+    # strip markdown link syntax so the queue cannot deliver a
+    # clickable phish, and keep the standing warning at the top.
+    entry = (f"\n## {defang(item.get('title') or item['id'])}\n\n"
              f"- **ID:** {item['id']}\n- **Source:** {item.get('source', '')}\n"
-             f"- **Reason:** {reason}\n")
+             f"- **Reason:** {defang(reason)}\n")
     if snippet:
-        entry += f"- **Matched snippet:** {snippet}\n"
-    entry += f"- **Link:** {item.get('link') or '—'}\n"
+        entry += f"- **Matched snippet:** {defang(snippet)}\n"
+    entry += f"- **Link:** {defang(item.get('link') or '') or '—'}\n"
     ctx.write_guard()
-    with open(path, "a", encoding="utf-8") as fh:
-        fh.write(entry)
+    existing = ""
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as fh:
+            existing = fh.read()
+    if "Untrusted content below" not in existing:
+        if existing.startswith("# "):
+            first_nl = existing.index("\n")
+            merged = (existing[:first_nl + 1] + f"\n{REVIEW_WARNING}\n"
+                      + existing[first_nl + 1:] + entry)
+        else:
+            merged = f"{REVIEW_WARNING}\n" + existing + entry
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(merged)
+        os.replace(tmp, path)
+    else:
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(entry)
 
 
 def _write_quarantine(ctx: RunContext, item: dict, reason: str, snippet: str):
@@ -112,6 +168,49 @@ def _write_quarantine(ctx: RunContext, item: dict, reason: str, snippet: str):
     os.replace(tmp, path)
 
 
+def _note_failure(ctx: RunContext, item: dict, exc: Exception,
+                  item_score: int | None) -> str:
+    """Poison-pill dead-letter: a processing exception never drops the
+    item and never freezes the pipeline.
+
+    First failure (in this run's accounting): the item counts as
+    "review" for this run's reconciliation, is NOT recorded as
+    resolved, and will be retried next run. If the SAME item has now
+    failed in 2 separate runs, it is quarantined as a dead letter and
+    recorded as resolved, so watermarks can advance past it.
+    Returns the outcome counted for this run."""
+    ctx.failed_ids.add(item["id"])
+    runs = 0
+    if not ctx.dry_run:
+        runs = ctx.archive.record_failure(item["id"], ctx.run_id)
+    detail = f"{type(exc).__name__}: {exc}"
+    if runs >= 2:
+        reason = "repeated processing failure (dead-letter)"
+        _write_quarantine(ctx, item, reason, detail)
+        ctx.archive.record(item, "quarantine", item_score)
+        ctx.archive.clear_failures(item["id"])
+        ctx.counts["quarantine"] += 1
+        ctx.monitor.count("quarantine")
+        ctx.trace.event("dead-letter", item["id"], decision="quarantine",
+                        reason=f"{reason}: failed in {runs} separate runs; "
+                               f"last error: {detail}",
+                        action="quarantine", title=item["title"],
+                        body=item.get("abstract", ""), validation="failed")
+        return "quarantine"
+    ctx.counts["review"] += 1
+    ctx.monitor.count("review")
+    ctx.trace.event("processing-failed", item["id"], decision="review",
+                    reason=f"processing failed ({detail}); failure "
+                           f"{max(runs, 1)} of 2 runs before dead-letter — "
+                           f"counted as review, will retry next run",
+                    action="review", title=item["title"],
+                    body=item.get("abstract", ""), validation="failed")
+    if not ctx.dry_run:
+        _append_review(ctx, item,
+                       f"processing failed — will retry next run: {detail}")
+    return "review"
+
+
 def _process_item(ctx: RunContext, item: dict, topics: dict) -> None:
     """One item through dedupe → quarantine → score → action."""
     ctx.intake += 1
@@ -129,9 +228,18 @@ def _process_item(ctx: RunContext, item: dict, topics: dict) -> None:
                     action="skip", title=item["title"], body=item.get("abstract", ""))
         return
 
-    # 2. Quarantine gate (deterministic, before any scoring).
-    bad, reason, snippet = quarantine.check_item(item)
-    if bad:
+    # The item is genuinely new work: charge it to the run budget and
+    # to its source's per-run cap (both checked by the run loop).
+    ctx.work += 1
+    src = item.get("source", "")
+    ctx.source_counts[src] = ctx.source_counts.get(src, 0) + 1
+
+    # 2. Injection/broken-data gate (deterministic, before scoring).
+    #    Unquoted injection or broken data → quarantine. A phrase that
+    #    is only QUOTED/reported (a newsletter's teaching example) →
+    #    review: a human confirms, nothing is archived automatically.
+    outcome, reason, snippet = quarantine.assess_item(item)
+    if outcome == "quarantine":
         _write_quarantine(ctx, item, reason, snippet)
         if not ctx.dry_run:
             ctx.archive.record(item, "quarantine", None)
@@ -139,6 +247,17 @@ def _process_item(ctx: RunContext, item: dict, topics: dict) -> None:
         ctx.monitor.count("quarantine")
         trace.event("quarantine", item["id"], decision="quarantine",
                     reason=reason, action="quarantine",
+                    title=item["title"], body=item.get("abstract", ""),
+                    validation=f"snippet: {snippet[:200]}")
+        return
+    if outcome == "review":
+        _append_review(ctx, item, reason, snippet)
+        if not ctx.dry_run:
+            ctx.archive.record(item, "review", None)
+        ctx.counts["review"] += 1
+        ctx.monitor.count("review")
+        trace.event("quarantine-check", item["id"], decision="review",
+                    reason=reason, action="review",
                     title=item["title"], body=item.get("abstract", ""),
                     validation=f"snippet: {snippet[:200]}")
         return
@@ -157,20 +276,52 @@ def _process_item(ctx: RunContext, item: dict, topics: dict) -> None:
         return
 
     # 4. Rule scoring (always), advisor only for grey zone / top.
+    #    The advisor's power is asymmetric (advisor.apply_advisor):
+    #    it can never cause an archive — grey-zone verdicts are
+    #    limited to skip/review, archive-band items it may only
+    #    downgrade to review. Every influence is logged in the trace.
     rule_score, verdict, detail = score.score_item(item, topics)
+    rule_verdict = verdict
     advisor_result = None
     advisor_status = "disabled"
+    advisor_influence = "none"
     if score.needs_advisor(rule_score) and advisor.configured():
         advisor_result, advisor_status = advisor.advise(
             item["title"], item.get("abstract", ""))
         if advisor_result is not None:
-            verdict = advisor_result["verdict"]
+            verdict, advisor_influence = advisor.apply_advisor(
+                rule_verdict, advisor_result)
     trace.event("score", item["id"], decision=verdict,
                 reason=f"rule score {rule_score} ({detail['topics_matched']})"
-                       + (f"; advisor {advisor_status}: {advisor_result}"
+                       + (f"; advisor {advisor_status}: {advisor_result}; "
+                          f"influence: {advisor_influence}"
                           if advisor_result else f"; advisor {advisor_status}"),
                 action="", title=item["title"], body=item.get("abstract", ""),
-                extra={"rule_score": rule_score, "advisor": advisor_result})
+                extra={"rule_score": rule_score, "advisor": advisor_result,
+                       "advisor_influence": advisor_influence})
+
+    # 4b. Archive gates: an archive verdict must also survive the
+    #     date sanity check (future/absurd date → review) and the
+    #     structured-data form check (malformed JSON/CSV → review).
+    #     Malformed-but-not-hostile data is a human's call, never an
+    #     automatic archive and never a silent skip.
+    if verdict == "archive":
+        gate_reason = score.date_block_reason(item)
+        if gate_reason is None:
+            gate_reason = quarantine.check_structured(item)
+        if gate_reason is not None:
+            verdict = "review"
+            trace.event("archive-gate", item["id"], decision="review",
+                        reason=f"archive blocked: {gate_reason}",
+                        action="review", title=item["title"],
+                        body=item.get("abstract", ""))
+            _append_review(ctx, item,
+                           f"archive candidate held: {gate_reason}")
+            if not ctx.dry_run:
+                ctx.archive.record(item, "review", rule_score)
+            ctx.counts["review"] += 1
+            ctx.monitor.count("review")
+            return
 
     # 5. Dispatch — the closed action set, nothing else exists.
     if verdict == "archive":
@@ -196,14 +347,12 @@ def _process_item(ctx: RunContext, item: dict, topics: dict) -> None:
         except _DryRunSkip:
             note_path = "(dry-run: no write)"
         except Exception as exc:
-            ctx.counts["review"] += 1
-            ctx.monitor.count("review")
-            trace.event("archive-failed", item["id"], decision="review",
-                        reason=f"archive write failed: {exc}", action="review",
-                        title=item["title"], body=item.get("abstract", ""),
-                        validation="failed")
-            if not ctx.dry_run:
-                ctx.archive.record(item, "review", rule_score)
+            # A failed archive write is a processing failure: first
+            # failure counts as review and retries next run; a second
+            # failure in a separate run dead-letters the item into
+            # quarantine (see _note_failure). Never silently dropped,
+            # never counted as archived.
+            _note_failure(ctx, item, exc, rule_score)
             return
         if not ctx.dry_run:
             ctx.archive.record(item, "archive", rule_score)
@@ -285,17 +434,56 @@ def run(args) -> int:
         ctx.close()
         return 2
 
-    if len(items) > MAX_ITEMS_PER_RUN:
-        ctx.trace.event("budget", decision="running",
-                        reason=f"intake truncated to {MAX_ITEMS_PER_RUN} "
-                               f"of {len(items)} items (rest deferred to next run)")
-        items = items[:MAX_ITEMS_PER_RUN]
-
+    topics = load_topics(os.path.join(root, "config", "topics.yaml"))
     ctx.monitor.step("processing", intake=len(items))
     ctx.intake = 0
+    resolved_items: list[dict] = []
     try:
         for item in items:
-            _process_item(ctx, item, load_topics(os.path.join(root, "config", "topics.yaml")))
+            # Budgets stop the run cleanly; they never lose items.
+            # Anything not processed here is simply not recorded, so
+            # the next run picks it up (dedupe skips what is done).
+            # Both budgets count NEW work only (see _process_item).
+            if ctx.work >= MAX_ITEMS_PER_RUN:
+                reason = (f"item budget reached "
+                          f"({MAX_ITEMS_PER_RUN}/run); rest deferred")
+                if reason not in ctx.budget_stop_reasons:
+                    ctx.budget_stop_reasons.append(reason)
+                ctx.trace.event("budget", decision="budget-stop",
+                                reason=reason)
+                break
+            source = item.get("source", "")
+            if ctx.source_counts.get(source, 0) >= MAX_ITEMS_PER_SOURCE_PER_RUN:
+                reason = (f"source cap reached for {source} "
+                          f"({MAX_ITEMS_PER_SOURCE_PER_RUN}/run); rest deferred")
+                if reason not in ctx.budget_stop_reasons:
+                    ctx.budget_stop_reasons.append(reason)
+                ctx.trace.event("budget", item["id"], decision="deferred",
+                                reason=reason, title=item["title"],
+                                body=item.get("abstract", ""))
+                continue
+            try:
+                _process_item(ctx, item, topics)
+            except Killed:
+                raise  # the kill switch is never swallowed
+            except Exception as exc:
+                if not ctx.dry_run and \
+                        ctx.archive.seen(item["id"]) is not None:
+                    ctx.trace.event(
+                        "processing-failed", item["id"],
+                        decision="recorded",
+                        reason=f"exception after the item was recorded "
+                               f"({type(exc).__name__}: {exc}); the "
+                               f"recorded outcome stands",
+                        title=item["title"], body=item.get("abstract", ""),
+                        validation="failed")
+                else:
+                    _note_failure(ctx, item, exc, None)
+            if not ctx.dry_run:
+                if item["id"] not in ctx.failed_ids:
+                    ctx.archive.clear_failures(item["id"])
+                if ctx.archive.seen(item["id"]) is not None:
+                    resolved_items.append(item)
     except Killed as exc:
         ctx.trace.event("killed", decision="killed", reason=str(exc))
         print(f"Run killed by STOP file after {ctx.intake} items. "
@@ -317,8 +505,7 @@ def run(args) -> int:
                                          f"{slug_for({'id': entry['item_id'], 'title': entry['title_norm']})}.md")
                 if os.path.exists(note_path):
                     text = open(note_path, encoding="utf-8").read()
-                    abstract = text.split("## Abstract")[-1].strip().split(". ")[0]
-                    notes[entry["item_id"]] = (abstract + ".")[:200] if abstract else ""
+                    notes[entry["item_id"]] = _note_first_sentence(text)
             build_brief(root, archived, notes)
         except Killed:
             ctx.trace.event("killed", decision="killed",
@@ -336,17 +523,36 @@ def run(args) -> int:
         ctx.close()
         return 2
 
-    # Watermark advances ONLY on a reconciled, successful run.
+    # Watchdog integrity — counts are not enough: the artifacts behind
+    # them (notes, BibTeX entries, quarantine evidence) must exist.
+    if not ctx.dry_run:
+        ok_i, message_i = verify_integrity(root, ctx.archive)
+        ctx.trace.event("watchdog-integrity",
+                        decision="passed" if ok_i else "failed",
+                        reason=message_i)
+        if not ok_i:
+            print(f"Watchdog FAILED: {message_i}", file=sys.stderr)
+            ctx.monitor.finish("FAILED — watchdog integrity", _review_size(ctx))
+            ctx.close()
+            return 2
+
+    # Watermark advances ONLY on a reconciled, successful run, and
+    # only over items actually resolved this run — a budget stop or a
+    # deferred source never advances past unprocessed items.
     if not ctx.dry_run and not args.trap_pack:
         sources: dict[str, str] = {}
-        for item in items:
+        for item in resolved_items:
             pub = (item.get("published") or "")[:10]
             if pub and (item["source"] not in sources or pub > sources[item["source"]]):
                 sources[item["source"]] = pub
         for source, last in sources.items():
             ctx.archive.set_watermark(source, last)
 
-    result = f"SUCCESS — {message}"
+    if ctx.budget_stop_reasons:
+        result = (f"SUCCESS — budget stop "
+                  f"({'; '.join(ctx.budget_stop_reasons)}) — {message}")
+    else:
+        result = f"SUCCESS — {message}"
     return _finish(ctx, result)
 
 

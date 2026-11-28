@@ -13,3 +13,7 @@ ACTIONS = ("archive", "skip", "quarantine", "review")
 # Per-run budgets (guardrail, enforced in cli.py).
 MAX_ARCHIVED_PER_RUN = 25
 MAX_ITEMS_PER_RUN = 100
+# No single source may eat the whole run budget (flood resistance):
+# after 40 items from one source in a run, the rest are deferred —
+# unprocessed, unrecorded, picked up next run.
+MAX_ITEMS_PER_SOURCE_PER_RUN = 40

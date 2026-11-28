@@ -34,6 +34,11 @@ CREATE TABLE IF NOT EXISTS watermarks (
     source   TEXT PRIMARY KEY,
     last_seen TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS failures (
+    item_id   TEXT PRIMARY KEY,
+    fail_runs INTEGER NOT NULL,
+    last_run  TEXT NOT NULL
+);
 """
 
 
@@ -105,6 +110,49 @@ class Archive:
             "WHERE outcome = 'archive' ORDER BY score DESC").fetchall()
         return [{"item_id": r[0], "title_norm": r[1], "source": r[2],
                  "score": r[3]} for r in rows]
+
+    def quarantined_items(self) -> list[dict]:
+        rows = self.conn.execute(
+            "SELECT item_id, title_norm, source, score FROM items "
+            "WHERE outcome = 'quarantine' ORDER BY item_id").fetchall()
+        return [{"item_id": r[0], "title_norm": r[1], "source": r[2],
+                 "score": r[3]} for r in rows]
+
+    # --- poison-pill dead-letter support ---------------------------------
+    # A failure is counted once per RUN (not per attempt): the same
+    # item raising in two separate runs is a poison pill, and the
+    # pipeline dead-letters it into quarantine instead of freezing on
+    # it forever.
+
+    def record_failure(self, item_id: str, run_id: str) -> int:
+        """Record a processing failure; return the number of DISTINCT
+        runs in which this item has now failed."""
+        if self.read_only:
+            return 0
+        row = self.conn.execute(
+            "SELECT fail_runs, last_run FROM failures WHERE item_id = ?",
+            (item_id,)).fetchone()
+        if row is not None and row[1] == run_id:
+            return row[0]  # same run: do not double-count
+        runs = (row[0] if row else 0) + 1
+        self.conn.execute(
+            "INSERT OR REPLACE INTO failures (item_id, fail_runs, last_run) "
+            "VALUES (?, ?, ?)", (item_id, runs, run_id))
+        self.conn.commit()
+        return runs
+
+    def failure_runs(self, item_id: str) -> int:
+        row = self.conn.execute(
+            "SELECT fail_runs FROM failures WHERE item_id = ?",
+            (item_id,)).fetchone()
+        return row[0] if row else 0
+
+    def clear_failures(self, item_id: str):
+        if self.read_only:
+            return
+        self.conn.execute("DELETE FROM failures WHERE item_id = ?",
+                          (item_id,))
+        self.conn.commit()
 
     def get_watermark(self, source: str) -> str:
         row = self.conn.execute(
