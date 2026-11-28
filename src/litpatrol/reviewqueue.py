@@ -64,6 +64,7 @@ SIGNAL_WEIGHTS: dict[str, int] = {
     "archive-gate": 30,
     "processing-failure": 30,
     "near-duplicate": 25,
+    "tortured-phrase": 25,
     "source-dead-letter-history": 20,
     "advisor-downgrade": 20,
     "version-cap": 20,

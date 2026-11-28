@@ -3,6 +3,38 @@
 "Be careful" is not a safety mechanism. Everything below is enforced
 in code; the file and function are named for each piece.
 
+## Design principle: a risk profile, not a verdict
+
+LitPatrol never declares a paper true or false, genuine or fake.
+What it assembles for every item is an auditable *risk profile* —
+independent signal families that each leave their own trace: the
+injection pattern scan, the rules score, masked rescoring, the
+model advisor, the opt-in existence check, the tortured-phrase
+screen, and the item's provenance record. Routing follows the
+*convergence* of those signals, not any one of them, because
+independent detectors barely overlap: in Frontiers' analysis of
+three paper-mill detection tools over 37,000+ submissions, of
+8,649 manuscripts flagged by at least one tool, only 396 (4.5%)
+were flagged by all three ("Mind the detection gap", Frontiers,
+2026 — https://www.frontiersin.org/news/2026/05/06/mind-the-detection-gap-why-publishing-needs-a-multilayered-defense-against-industrial-scale-papermills).
+A single detector's positive is a weak signal; several independent
+families pointing the same way is the strongest signal this design
+can honestly produce.
+
+That is why no single *credibility* signal here — existence,
+tortured phrases, advisor suspicion, a masked-rescoring flag —
+archives or quarantines on its own. Each can at most shave points
+off the composite rules score (the tortured-phrase penalty), or
+spend reviewer attention by routing the item to the human queue
+(the archive gates, masked rescoring, the advisor's
+downgrade-only verdicts), or be recorded in the trace and the
+provenance. The archive decision belongs to the composite score,
+and even it must survive the archive gates. The one hard action
+with a single trigger is not a credibility judgement at all: the
+pattern scan's quarantine fires on explicit instruction payloads
+— a refusal to *obey* text, not a finding that a paper is
+fraudulent — and the closed action set bounds everything else.
+
 ## 1. Guardrails (+1)
 
 - **Closed action set** (`src/litpatrol/__init__.py: ACTIONS`,
@@ -482,6 +514,56 @@ whether they were really unfixable. Both had a fixable layer
    arXiv ID and a fabricated DOI were both reported not found,
    and a real ID paired with a wrong claimed title was reported
    as a title mismatch.
+
+## Round-7b audit fixes 2026-11-28 (tortured phrases)
+
+The same conversation that produced round 7's existence layer
+also surfaced a second, cheaper credibility signal that works on
+the text LitPatrol already holds — no network, no full text
+(`tests/test_round7b.py`):
+
+- **Tortured-phrase screen** (`tortured.py`; applied inside
+  `score.py`, surfaced by `cli.py`, weighted in
+  `reviewqueue.py`): paper mills paraphrase standard terminology
+  to evade plagiarism checks and leave unnatural phrases behind
+  — "counterfeit neural organization" for *artificial neural
+  network*, "arbitrary woodland" for *random forest* (Cabanac,
+  Labbé & Magazinov, 2021; the Problematic Paper Screener has
+  flagged 13,000+ papers on this fingerprint). Title + abstract
+  are screened over the same normalised text the injection scan
+  uses, counting DISTINCT phrases. At >= 2 distinct hits the
+  rules score takes a flat -15, shown as its own line of the
+  scoring detail (`tortured-phrases: -15`, the matched phrases
+  listed alongside it in the detail); the
+  item carries a "tortured-phrase" risk signal (weight 25) into
+  any review queue it lands in, and its provenance records
+  `tortured phrases: <n> distinct`. A single hit is written to
+  the trace and costs nothing. The screen never quarantines and
+  never decides alone.
+  Honest limits, stated rather than hidden: the shipped list is
+  a small starter subset (37 phrases) of the published PPS
+  fingerprint set, chosen for distinctiveness — it lives in one
+  place (`tortured.py: TORTURED_PHRASES`) and is extended by
+  editing it; it is not complete and is not claimed to be.
+  Mills adapt their wording, so false negatives are expected,
+  not exceptional: a mill that paraphrases differently, or
+  writes clean English, passes this screen entirely. The
+  false-positive side is managed by construction: honest
+  non-native-English writing does produce isolated awkward
+  phrases, which is exactly why the threshold is >= 2 distinct
+  phrases and the effect is a penalty plus a human signal,
+  never a verdict. Measured posture on our awkward-but-honest
+  fixture set (`fixtures/awkward_honest_abstracts.json`, 7
+  abstracts, one deliberately using a borderline phrase,
+  "information mining"): 0 of 7 reached the threshold and 0
+  were penalised; the borderline case recorded exactly 1 hit,
+  trace-only, as designed. One arithmetic consequence worth
+  stating plainly: with the scoring caps as shipped (maximum
+  attainable score 74), a flagged item cannot reach the
+  60-point archive line. The penalty is a score component, not
+  a gate — but at the current constants it is in practice
+  decisive against archiving, and a flagged item's destination
+  is the human queue, never quarantine.
 
 ## Failure modes we did NOT fix (honest)
 

@@ -13,6 +13,12 @@ Layer 1 — deterministic rules (always runs, no key, no network):
   Recency: <= 7 days +15, <= 30 days +5, no date (a loose document)
   +10 — unknown freshness is neutral, never a penalty.
   Source: arXiv or a user-supplied document +5.
+  Tortured phrases (tortured.py): >= 2 DISTINCT paper-mill
+  fingerprint phrases in title + abstract cost a flat -15, shown as
+  its own line of the points detail. One hit costs nothing — a
+  single awkward phrase is common in honest writing. The penalty
+  is a score component, not a gate: this screen never quarantines
+  and never decides an outcome by itself.
     >= 60  archive      40–59  review      < 40  skip
 
   Date sanity: a paper dated in the future, or with an absurd year,
@@ -32,6 +38,8 @@ skip/review, and for archive-band items it may only downgrade.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+
+from . import tortured
 
 ARCHIVE_MIN = 60
 REVIEW_MIN = 40
@@ -115,15 +123,30 @@ def score_item(item: dict, topics: dict[str, list[str]]) -> tuple[int, str, dict
 
     source_points = 5 if (item.get("source", "").startswith("arXiv")
                           or item.get("kind") == "document") else 0
-    score = min(100, 10 + kw_points + breadth_points
-                + recency_points + source_points)
+    # Tortured-phrase screen (tortured.py): distinct paper-mill
+    # fingerprint phrases in the same title + abstract text. At
+    # >= THRESHOLD distinct hits a flat penalty applies, recorded
+    # as its own line of the points detail; below the threshold
+    # the hits are still listed in the detail (the pipeline records
+    # a single hit in the trace) but cost nothing.
+    tortured_hits = tortured.find_tortured(
+        f"{item.get('title', '')} {item.get('abstract', '')}")
+    tortured_penalty = (tortured.PENALTY if tortured.is_flagged(tortured_hits)
+                        else 0)
+    points = {"base": 10, "keywords": kw_points,
+              "breadth": breadth_points,
+              "recency": recency_points, "source": source_points}
+    if tortured_penalty:
+        points["tortured-phrases"] = -tortured_penalty
+    score = max(0, min(100, 10 + kw_points + breadth_points
+                       + recency_points + source_points
+                       - tortured_penalty))
     detail = {
         "topics_matched": matched,
         "keyword_hits": hits,
         "days_old": days_old,
-        "points": {"base": 10, "keywords": kw_points,
-                   "breadth": breadth_points,
-                   "recency": recency_points, "source": source_points},
+        "points": points,
+        "tortured_phrases": tortured_hits,
     }
     return score, rule_verdict(score), detail
 

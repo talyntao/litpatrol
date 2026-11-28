@@ -33,7 +33,8 @@ import uuid
 from . import (ACTIONS, MAX_ARCHIVED_PER_RUN, MAX_ITEMS_PER_RUN,
                MAX_ITEMS_PER_SOURCE_PER_RUN, MAX_ITEM_TEXT_CHARS,
                MAX_VERSIONS_PER_TITLE_PER_RUN)
-from . import advisor, existence, quarantine, reviewqueue, scan, score
+from . import (advisor, existence, quarantine, reviewqueue, scan, score,
+               tortured)
 from .archive import archive_item, slug_for, update_index
 from .brief import build_brief
 from .config import load_topics, load_yaml, project_root
@@ -411,6 +412,39 @@ def _process_item(ctx: RunContext, item: dict, topics: dict) -> None:
                            "title_chars": len(title_text),
                            "body_chars": len(body_text)})
 
+    # 1c. Tortured-phrase screen (tortured.py): count DISTINCT
+    #     paper-mill fingerprint phrases over the same text the
+    #     pattern scan sees. A single hit is recorded in the trace
+    #     and otherwise ignored — honest awkward writing is common.
+    #     At >= THRESHOLD distinct hits the item is flagged: the
+    #     rules score applies its -15 penalty (score.py, from its
+    #     own identical screen of the same text), the item carries
+    #     a "tortured-phrase" risk signal into any review queue it
+    #     lands in, and its provenance records the count. The
+    #     screen never quarantines and never decides alone.
+    tortured_hits = tortured.find_tortured(
+        f"{item.get('title', '')}\n{item.get('abstract', '')}")
+    tortured_flagged = tortured.is_flagged(tortured_hits)
+    if tortured_hits:
+        trace.event(
+            "tortured-phrases", item["id"],
+            decision="flagged" if tortured_flagged else "noted",
+            reason=(f"{len(tortured_hits)} distinct tortured "
+                    f"phrase(s): {', '.join(tortured_hits)}"
+                    + ("; score penalty and review-queue signal apply"
+                       if tortured_flagged else
+                       "; below the 2-distinct threshold — recorded "
+                       "only, no penalty")),
+            title=item["title"], body=item.get("abstract", ""),
+            extra={"tortured_phrases": tortured_hits,
+                   "tortured_distinct": len(tortured_hits),
+                   "tortured_penalty": (tortured.PENALTY
+                                        if tortured_flagged else 0)})
+    if tortured_flagged:
+        prov["checks"].append(
+            f"tortured phrases: {len(tortured_hits)} distinct")
+    tortured_signals = ["tortured-phrase"] if tortured_flagged else []
+
     # 2. Injection/broken-data gate (deterministic, before scoring).
     #    Unquoted injection or broken data → quarantine. A phrase that
     #    is only QUOTED/reported (a newsletter's teaching example) →
@@ -429,7 +463,8 @@ def _process_item(ctx: RunContext, item: dict, topics: dict) -> None:
         return
     if outcome == "review":
         _append_review(ctx, item, reason, snippet,
-                       signals=["quoted-pattern"], security=security)
+                       signals=["quoted-pattern"] + tortured_signals,
+                       security=security)
         if not ctx.dry_run:
             ctx.archive.record(item, "review", None)
         ctx.counts["review"] += 1
@@ -451,7 +486,8 @@ def _process_item(ctx: RunContext, item: dict, topics: dict) -> None:
     match = ctx.archive.is_near_duplicate(item)
     if match and not ctx.archive.is_new_version(item):
         reason = f"near-duplicate of archived title: {match!r}"
-        _append_review(ctx, item, reason, signals=["near-duplicate"],
+        _append_review(ctx, item, reason,
+                       signals=["near-duplicate"] + tortured_signals,
                        security=security)
         if not ctx.dry_run:
             ctx.archive.record(item, "review", None)
@@ -530,7 +566,10 @@ def _process_item(ctx: RunContext, item: dict, topics: dict) -> None:
                        "advisor_influence": advisor_influence,
                        "masked_score": (masked_info or {}).get("masked_score"),
                        "masked_delta": (masked_info or {}).get("delta"),
-                       "content_driven": content_driven})
+                       "content_driven": content_driven,
+                       "tortured_phrases": detail["tortured_phrases"],
+                       "tortured_penalty": (
+                           tortured.PENALTY if tortured_flagged else 0)})
 
     # 4b. Archive gates: an archive verdict must also survive the
     #     date sanity check (future/absurd date → review) and the
@@ -559,7 +598,7 @@ def _process_item(ctx: RunContext, item: dict, topics: dict) -> None:
                         body=item.get("abstract", ""))
             _append_review(ctx, item,
                            f"archive candidate held: {gate_reason}",
-                           signals=["archive-gate"],
+                           signals=["archive-gate"] + tortured_signals,
                            item_score=rule_score, security=security)
             if not ctx.dry_run:
                 ctx.archive.record(item, "review", rule_score)
@@ -578,7 +617,8 @@ def _process_item(ctx: RunContext, item: dict, topics: dict) -> None:
             reason = (f"version cap: {MAX_VERSIONS_PER_TITLE_PER_RUN} "
                       f"versions of this title already archived this "
                       f"run — further versions need a human")
-            _append_review(ctx, item, reason, signals=["version-cap"],
+            _append_review(ctx, item, reason,
+                           signals=["version-cap"] + tortured_signals,
                            item_score=rule_score, security=security)
             if not ctx.dry_run:
                 ctx.archive.record(item, "review", rule_score)
@@ -590,7 +630,8 @@ def _process_item(ctx: RunContext, item: dict, topics: dict) -> None:
             return
         if ctx.counts["archive"] >= MAX_ARCHIVED_PER_RUN:
             reason = "archive budget reached (25/run); deferred to human queue"
-            _append_review(ctx, item, reason, signals=["archive-budget"],
+            _append_review(ctx, item, reason,
+                           signals=["archive-budget"] + tortured_signals,
                            item_score=rule_score, security=security)
             if not ctx.dry_run:
                 ctx.archive.record(item, "review", rule_score)
@@ -657,7 +698,12 @@ def _process_item(ctx: RunContext, item: dict, topics: dict) -> None:
                     extra={"provenance": prov})
     elif verdict == "review":
         reason = f"grey-zone score {rule_score} — needs a human"
-        signals: list[str] = []
+        signals: list[str] = list(tortured_signals)
+        if tortured_flagged:
+            reason += (f"; tortured-phrase screen: "
+                       f"{len(tortured_hits)} distinct paper-mill "
+                       f"phrases (the -{tortured.PENALTY} penalty is "
+                       f"already in the score)")
         if content_driven:
             reason += (f"; content-driven decision (full score "
                        f"{rule_score} vs metadata-only "

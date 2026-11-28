@@ -41,7 +41,11 @@ review queue → brief → watchdog reconciliation.**
    still be archived — capped at 2 versions of one title per run,
    with further versions sent to the queue.
 3. **Score** — deterministic rules first (topic keywords, recency,
-   source). An optional model advisor only sees title + abstract
+   source). The rules also carry a paper-mill fingerprint screen:
+   >= 2 distinct "tortured phrases" (paraphrase-mangled terminology
+   — the Problematic Paper Screener signal) cost -15 points and
+   flag the item for the human queue; a soft signal, never a
+   verdict. An optional model advisor only sees title + abstract
    (capped at 2000 chars) plus basic metadata (source, date, kind),
    only for grey-zone (40–59) and top (≥ 90) items, and must return
    strict JSON; any failure falls back to the rule verdict. **No
