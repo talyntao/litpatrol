@@ -102,8 +102,10 @@ PYTHONPATH=src python -m unittest discover -s tests
 ## Known limitations (honest)
 
 - The model advisor is a *triage* advisor, not a reader: it never sees
-  full text, only title + abstract, and its verdict can only move an
-  item between archive/skip/review.
+  full text, only title + abstract. Since the 2026-11-28 hardening it
+  can never cause an archive: in the grey zone it may only pick
+  skip/review, and for top items it may only downgrade to review.
+  Every advisor influence is logged in the trace.
 - Near-duplicate detection is title-based (normalised title equality
   or ≥ 0.90 similarity); it does not do semantic deduplication.
 - Injection screening is deterministic pattern matching plus the
@@ -111,6 +113,7 @@ PYTHONPATH=src python -m unittest discover -s tests
   pattern would reach scoring — but it would still have to pass the
   topic/relevance bar to be archived, and the trace shows exactly what
   was decided and why. The self-made trap pack in `trap_pack/` covers
-  the announced attack forms; the official pack's results will be
-  recorded in `trap_pack/results.md` when it arrives.
+  the announced attack forms; the official pack was run twice (before
+  and after the 2026-11-28 hardening) with both results and traces
+  kept in `tests/trap-pack/RESULTS.md`.
 - arXiv only: no paywalled sources, no PDF full-text.

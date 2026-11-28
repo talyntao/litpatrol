@@ -46,7 +46,10 @@ Exactly four actions exist in code (`ACTIONS` in `__init__.py`):
 `archive | skip | quarantine | review`. The rule scorer emits three
 of them; quarantine is decided deterministically before scoring; the
 advisor's verdict is validated against the same set and rejected
-otherwise. Per-run budgets: max 25 archived, max 100 items processed.
+otherwise. Per-run budgets: max 25 archived, max 100 items processed,
+max 40 new items from any single source. A processing failure counts
+as review and retries next run; failing in 2 separate runs sends the
+item to quarantine as a dead letter instead of freezing the pipeline.
 
 ## Run ledger (watchdog)
 
