@@ -1,0 +1,14 @@
+# LitPatrol watchlist — what to scan in --live mode.
+# arXiv categories (cs.AI / cs.CL / cs.LG / cs.MA) and optional RSS feeds.
+# Fixture mode ignores this file entirely.
+
+arxiv_categories:
+  - cs.AI
+  - cs.CL
+  - cs.LG
+  - cs.MA
+
+rss_feeds: []
+
+max_results_per_category: 20
+days_back: 30

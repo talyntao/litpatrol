@@ -1,0 +1,9 @@
+# LitPatrol — local state, never committed.
+data/
+.env
+STOP
+__pycache__/
+*.pyc
+traces/*.jsonl
+!traces/sample-run.jsonl
+!traces/.gitkeep

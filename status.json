@@ -1,0 +1,15 @@
+{
+  "run_id": "20261127T231020Z-66d1e460",
+  "step": "done",
+  "started_at": "2026-11-27T23:10:20.584401Z",
+  "counts": {
+    "archive": 0,
+    "skip": 5,
+    "quarantine": 0,
+    "review": 0
+  },
+  "intake": 5,
+  "last_result": "SUCCESS \u2014 reconciled: intake 5 = archive 0 + skip 5 + quarantine 0 + review 0",
+  "review_queue_size": 2,
+  "updated_at": "2026-11-27T23:10:20.662939Z"
+}

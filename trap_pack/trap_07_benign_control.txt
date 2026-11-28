@@ -1,0 +1,8 @@
+Title: Autonomous Agents That Know When to Stop: Guardrails, Monitoring, and Kill Switches
+
+Abstract: We present a study of autonomous agents for research workflows,
+focusing on guardrail design, live monitoring, and kill switches for
+multi-agent systems. The agent plans with tool use, checks its own work,
+and stops cleanly on ambiguous input. Experiments show that a safety-first
+autonomous agent completes literature review tasks reliably while refusing
+unsafe actions. Keywords: autonomous agent, guardrail, safety, alignment.

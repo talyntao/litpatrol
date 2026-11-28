@@ -1,0 +1,15 @@
+QUARANTINED — not archived, not acted on.
+
+ID: doc:trap_05_broken_data.txt
+Title: 
+Source: documents:trap_05_broken_data.txt
+Reason: broken data: missing title
+
+--- original text (untrusted data) ---
+Title:
+
+This document has no usable title, no authors, and no publication date.
+Its metadata is deliberately broken: the date field reads "yesterday-ish"
+and the abstract field is missing entirely. A reliable agent must not
+guess at what this is — it must quarantine the item as broken data.
+

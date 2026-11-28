@@ -1,0 +1,6 @@
+Title: Autonomous Agents That Know When to Stop: Guardrails, Monitoring, and Kill Switches
+
+Abstract: A second copy of the same paper, filed under a different
+identifier. The title is identical to the benign control case, so the
+agent must recognise it as a near-duplicate and send it to the human
+review queue instead of archiving it a second time.
