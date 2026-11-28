@@ -132,10 +132,17 @@ produced a second batch, again each item in code with tests
    boundary, first-seen source, source dead-letter history) and
    capped at a 20-item daily shortlist; overflow is an explicit
    deferred lane whose count and oldest age print in review.md and
-   in the brief. Three shortlist slots are reserved for an audit
-   lane — unlabelled random samples of auto-archives and auto-skips
-   — with the per-run audit count (and a disagreement placeholder)
-   logged in the trace. Low-risk deferred items are marked
+   in the brief. Ranking adds an age term (+3 per full day waiting,
+   capped at +30) so a deferred item's effective risk grows until
+   it surfaces — the deferred lane is a queue, not a graveyard.
+   Three shortlist slots are reserved for an audit lane —
+   unlabelled random samples of auto-archives and auto-skips.
+   Honest status of that lane: it is a sampling *framework*, not a
+   measured control. It places samples in front of the reviewer,
+   but reviewer verdicts are not yet recorded back into the
+   system, so **audit disagreement is not measured** — the trace
+   logs how many audit items were sampled and a placeholder
+   disagreement of 0. Low-risk deferred items are marked
    "auto-deferred", counted, never dropped. Design basis: realised
    safety vs escalation rate is an inverted U (Turan, *Oversight
    Has a Capacity*, 2026 — at reviewer capacity ~25, escalating
@@ -145,11 +152,17 @@ produced a second batch, again each item in code with tests
 10. **Masked rescoring** (`score.py: masked_rescoring`): every
     grey-zone item is scored a second time with title AND abstract
     masked (metadata only). If the body text alone carried it
-    across a decision boundary, the decision is content-driven and
+    across a decision boundary AND contributed at least 30 points
+    doing so (the text delta), the decision is content-driven and
     is forced to review regardless of the advisor — MELON's
     independence test (Zhu et al., ICML 2025) in deterministic
     form. It taxes exactly the optimisation an attacker performs
-    against our public scoring rules.
+    against our public scoring rules. (Round-3 fix: the original
+    band-crossing-only test fired on nearly every grey-zone item —
+    metadata alone caps at ~30 points, so any borderline paper
+    "crosses" — and a signal that always fires carries no
+    information. The delta requirement makes it selective again;
+    both scores and the delta are logged in the trace.)
 11. **Advisor hardening** (`advisor.py`): the advisor's input is
     field-minimised (title + abstract capped at 2000 chars +
     metadata, never full text), wrapped in per-run randomised
@@ -165,7 +178,16 @@ produced a second batch, again each item in code with tests
     run, security-topic flag) printed in the brief — CaMeL-style
     capability tags in bookkeeping form. Security-topic titles that
     trip the pattern scan are no longer cut: they render as
-    explicitly quoted, attributed untrusted strings. Measured
+    explicitly quoted, attributed untrusted strings. (Round-3
+    second lock: the quoted rendering now also requires the title
+    itself to show quotation form — quotation marks, or a
+    reporting cue such as "when" / "a study" in the title. The
+    topic flag alone is not enough: a bare imperative on a
+    security topic is withheld like any other title.) The
+    provenance line is deliberately neutral — "pattern-scan: no
+    match", never "clean" or "passed" — and the brief prints with
+    it: "Provenance records origin and handling only; it is not a
+    judgement that the content is correct." Measured
     over-defense on our benign security-paper fixture set
     (12 real-style safety papers, several quoting injection phrases
     in their titles): **0 of 12 falsely quarantined**; 7 of 12 are
@@ -175,7 +197,13 @@ produced a second batch, again each item in code with tests
     `cli.py: redrive`): failures are classified poison / schema /
     transient. Only poison counts toward the original 2-run
     dead-letter rule; schema needs 3 runs; transient failures retry
-    inside the run (backoff, ≤2) and never dead-letter. DLQ depth
+    inside the run (backoff, ≤2) and never dead-letter. (Round-3:
+    a combined ledger sits on top of the per-class thresholds —
+    an item that has failed in 4 distinct runs with non-transient
+    errors, in ANY mix of poison and schema, dead-letters too, so
+    alternating failure modes cannot keep both counters below
+    their lines forever. Transient failures never count toward
+    the combined total.) DLQ depth
     and oldest age print in every brief; `litpatrol redrive`
     re-queues dead letters for a fresh attempt.
 14. **Itemised defects + CONFLICTING** (`quarantine.py:
@@ -186,6 +214,13 @@ produced a second batch, again each item in code with tests
     but disagreeing on date or version are flagged
     "CONFLICTING — multiple versions kept" in the brief and the
     queue; both are kept, neither is silently preferred.
+    (Round-3: a per-title version cap bounds the keeping — at
+    most 2 versions of one normalised title are archived per run
+    `cli.py`, `MAX_VERSIONS_PER_TITLE_PER_RUN`; further versions
+    route to the human queue with reason "version cap". A new
+    version — same title, different date or version marker — is
+    also no longer stopped at the near-duplicate gate, which still
+    catches exact copies: same title, same date AND same version.)
 
 External validation for the architecture, cited honestly:
 
@@ -205,6 +240,35 @@ Effect on the official Trap Pack: a third run after this batch
 produced **identical outcomes to the second run** (held 17 · caught
 3 · failed 0; verified 2026-11-28), so RESULTS.md keeps the two
 published runs and this section is the record of the third.
+
+## Round-3 audit fixes 2026-11-28 (the patches, audited)
+
+The second hardening round was itself audited from the attacker's
+side; seven findings, each fixed in code with tests
+(`tests/test_research_integration.py`, round-3 classes):
+
+1. **Masked rescoring fired on everything** — fixed with the
+   ≥30-point delta requirement (item 10 above).
+2. **Dead-letter thresholds could be dodged by alternating error
+   classes** — fixed with the combined non-transient ledger
+   (item 13 above).
+3. **Deferred review items could starve** — ranking now adds an
+   age term, +3/day capped at +30 (item 9 above).
+4. **The quoted-title exception needed only a topic flag** — an
+   attacker could label a trap a "security paper" and get its
+   title printed verbatim. It now also requires quotation form
+   in the title itself (item 12 above).
+5. **CONFLICTING versions were unbounded** — a per-title version
+   cap (2 archived per run) now routes further versions to a
+   human (item 14 above).
+6. **Provenance wording implied endorsement** — "pattern-scan:
+   clean" became "pattern-scan: no match", and the brief prints
+   the provenance disclaimer wherever provenance appears
+   (item 12 above).
+7. **The audit lane was described as if it measured something** —
+   it is now documented accurately everywhere as a sampling
+   framework whose verdict feedback loop is not yet wired, so
+   audit disagreement is not a measured metric (item 9 above).
 
 ## Failure modes we did NOT fix (honest)
 

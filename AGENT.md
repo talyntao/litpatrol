@@ -26,8 +26,10 @@ advisor.py    Layer 2 optional model advisor (strict JSON, fallback,
               spotlighting + per-run canary check, demoted power)
 quarantine.py deterministic injection screen + broken-data gate,
               itemised structured-data defects
-reviewqueue.py the human queue: risk ranking, 20-item daily
-              shortlist, deferred lane, audit lane, legacy import
+reviewqueue.py the human queue: risk ranking + age term, 20-item
+              daily shortlist, deferred lane, audit lane (sampling
+              framework only — verdict feedback not yet wired, so
+              audit disagreement is not measured), legacy import
 archive.py    notes + BibTeX + index (temp -> validate -> rename)
 brief.py      weekly reading brief, rebuilt from the archive, with
               provenance lines, CONFLICTING flags, queue/DLQ status
@@ -66,6 +68,11 @@ as review and retries next run; failures are classified (poison /
 schema / transient) and only poison (2 runs) or schema (3 runs)
 failures send the item to quarantine as a dead letter — transient
 infrastructure failures never do, and retry inside the run first.
+A combined ledger also dead-letters an item after 4 runs of
+non-transient failures in any mix of classes, so alternating
+failure modes cannot dodge both thresholds. At most 2 versions of
+one normalised title are archived per run; further versions go to
+the review queue ("version cap").
 `python -m litpatrol redrive` re-queues dead-lettered items.
 
 ## Run ledger (watchdog)
