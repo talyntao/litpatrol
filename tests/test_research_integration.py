@@ -18,6 +18,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
@@ -340,7 +341,11 @@ class TestProvenanceAndConflicts(unittest.TestCase):
                 brief = fh.read()
             self.assertIn("**Provenance:**", brief)
             self.assertIn("trust class fixture", brief)
-            self.assertIn("pattern-scan: clean", brief)
+            self.assertIn("pattern-scan: no match", brief)
+            self.assertNotIn("pattern-scan: clean", brief)
+            self.assertIn("Provenance records origin and handling "
+                          "only; it is not a judgement that the "
+                          "content is correct.", brief)
             self.assertIn("**Review queue:**", brief)
             self.assertIn("**Dead-letter queue:** 0", brief)
             db = Archive(os.path.join(dest, "data", "litpatrol.db"))
@@ -348,7 +353,8 @@ class TestProvenanceAndConflicts(unittest.TestCase):
             self.assertEqual(len(archived), 1)
             prov = archived[0]["provenance"]
             self.assertEqual(prov["trust_class"], "fixture")
-            self.assertIn("structured: ok", prov["checks"])
+            self.assertIn("structured check: no defects found",
+                          prov["checks"])
             db.close()
         finally:
             shutil.rmtree(tmp)
@@ -617,6 +623,259 @@ class TestItemisedDefects(unittest.TestCase):
         reason = quarantine.check_structured(self._doc("doc:x.csv", body))
         self.assertIsNotNone(reason)
         self.assertIn("row 2: expected 3 columns, found 2", reason)
+
+
+# ---------------------------------------------------------------------
+# Round-3 audit fixes (2026-11-28): the patches above audited again.
+# ---------------------------------------------------------------------
+
+class TestMaskedRescoringSelectivity(unittest.TestCase):
+    """Round-3 fix 1: band-crossing alone fired on nearly every
+    grey-zone item (metadata caps at ~30), so the content-driven flag
+    meant nothing. It now also requires a >= 30-point text delta."""
+
+    def test_large_delta_across_boundary_is_content_driven(self):
+        item = paper("Notes on Agents",
+                     "An autonomous agent with a guardrail.",
+                     published="2026-09-01")
+        info = score.masked_rescoring(item, TOPICS)
+        self.assertEqual(info["full_band"], "review")
+        self.assertEqual(info["masked_band"], "skip")
+        self.assertGreaterEqual(info["delta"],
+                                score.CONTENT_DRIVEN_MIN_DELTA)
+        self.assertEqual(info["delta"], info["text_points"])
+        self.assertTrue(info["content_driven"])
+
+    def test_small_delta_across_boundary_is_not_content_driven(self):
+        # Grey-zone score built mostly from metadata + a little text:
+        # full 53 (review band) vs masked 30 (skip band) — the bands
+        # differ, but the text only contributed 23 points, so this is
+        # an ordinary borderline paper, not a text-driven one.
+        item = paper("A Note on Citation Graphs",
+                     "We study citation networks and bibliography "
+                     "management for researchers.")
+        info = score.masked_rescoring(item, TOPICS)
+        self.assertEqual(info["full_band"], "review")
+        self.assertEqual(info["masked_band"], "skip")
+        self.assertLess(info["delta"], score.CONTENT_DRIVEN_MIN_DELTA)
+        self.assertFalse(info["content_driven"])
+
+    def test_unflagged_grey_zone_item_can_be_advisor_skipped(self):
+        # Selectivity cuts both ways: with the flag no longer firing
+        # on every grey-zone item, an advisor skip stands again for
+        # an ordinary borderline paper.
+        tmp = tempfile.mkdtemp()
+        try:
+            item = paper("A Note on Citation Graphs",
+                         "We study citation networks and bibliography "
+                         "management for researchers.")
+            fake = ({"verdict": "skip", "score": 10,
+                     "reason": "off topic"}, "ok")
+            with mock.patch.object(cli.advisor, "configured",
+                                   return_value=True), \
+                 mock.patch.object(cli.advisor, "advise",
+                                   return_value=fake):
+                ctx = _ctx(tmp)
+                cli._process_item(ctx, item, TOPICS)
+                self.assertEqual(ctx.counts["skip"], 1)
+                self.assertEqual(ctx.counts["review"], 0)
+                ctx.close()
+        finally:
+            shutil.rmtree(tmp)
+
+
+class TestCombinedDeadLetterLedger(unittest.TestCase):
+    """Round-3 fix 2: one combined ledger over non-transient failure
+    classes, so alternating failure modes cannot dodge every
+    per-class threshold forever; transient failures never count."""
+
+    ON_TOPIC = ("An autonomous agent with tool use, guardrails and "
+                "safety for multi-agent planning.")
+
+    def _run_failing(self, tmp, item, exc):
+        ctx = _ctx(tmp)
+        with mock.patch.object(cli, "archive_item", side_effect=exc):
+            cli._process_item(ctx, item, TOPICS)
+        counts = dict(ctx.counts)
+        ctx.close()
+        return counts
+
+    def test_alternating_failures_dead_letter_on_fourth_run(self):
+        tmp = tempfile.mkdtemp()
+        try:
+            item = paper("Guardrails for Autonomous Tool-Using Agents",
+                         self.ON_TOPIC)
+            # schema, poison, schema, poison — neither class reaches
+            # its own threshold before the fourth run (schema would
+            # need 3, poison 2, and the mix keeps both below the line
+            # until the combined total reaches 4).
+            seq = [ValueError("bad form"), RuntimeError("boom"),
+                   ValueError("bad form"), RuntimeError("boom")]
+            counts = [self._run_failing(tmp, item, exc) for exc in seq]
+            self.assertEqual(counts[0]["review"], 1)
+            self.assertEqual(counts[1]["review"], 1)
+            self.assertEqual(counts[2]["review"], 1)
+            self.assertEqual(counts[3]["quarantine"], 1)
+            db = Archive(os.path.join(tmp, "data", "litpatrol.db"))
+            self.assertEqual(db.dlq_stats()["depth"], 1)
+            db.close()
+        finally:
+            shutil.rmtree(tmp)
+
+    def test_purely_transient_failures_never_dead_letter(self):
+        tmp = tempfile.mkdtemp()
+        try:
+            item = paper("Guardrails for Autonomous Tool-Using Agents",
+                         self.ON_TOPIC)
+            # Five runs — beyond the combined threshold of 4 — and a
+            # purely transient item still never dead-letters, because
+            # transient failures never enter the ledger.
+            for _ in range(5):
+                counts = self._run_failing(tmp, item,
+                                           OSError("disk busy"))
+                self.assertEqual(counts["review"], 1)
+                self.assertEqual(counts["quarantine"], 0)
+            db = Archive(os.path.join(tmp, "data", "litpatrol.db"))
+            info = db.failure_info(item["id"])
+            self.assertEqual(info["transient"], 5)
+            self.assertEqual(info["poison"] + info["schema"], 0)
+            self.assertEqual(db.dlq_stats()["depth"], 0)
+            db.close()
+        finally:
+            shutil.rmtree(tmp)
+
+
+class TestReviewQueueAging(unittest.TestCase):
+    """Round-3 fix 3: waiting earns risk points, so deferred items
+    surface instead of starving."""
+
+    NOW = datetime(2026, 11, 28, 12, 0, tzinfo=timezone.utc)
+
+    def _stamp(self, dt):
+        return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def test_age_points_rate_and_cap(self):
+        self.assertEqual(reviewqueue.age_points(
+            self._stamp(self.NOW), self.NOW), 0)
+        self.assertEqual(reviewqueue.age_points(
+            self._stamp(self.NOW - timedelta(days=1)), self.NOW), 3)
+        self.assertEqual(reviewqueue.age_points(
+            self._stamp(self.NOW - timedelta(days=9)), self.NOW), 27)
+        self.assertEqual(reviewqueue.age_points(
+            self._stamp(self.NOW - timedelta(days=10)), self.NOW), 30)
+        self.assertEqual(reviewqueue.age_points(
+            self._stamp(self.NOW - timedelta(days=40)), self.NOW), 30,
+            "age term is capped")
+        self.assertEqual(reviewqueue.age_points("not-a-date",
+                                                self.NOW), 0)
+        self.assertEqual(reviewqueue.age_points(None, self.NOW), 0)
+
+    def test_old_low_signal_item_outranks_fresh_medium_signal(self):
+        old = _entry("old:1", risk=5.0, signals=[],
+                     enqueued=self._stamp(self.NOW
+                                          - timedelta(days=15)))
+        fresh = _entry("fresh:1", risk=30.0,
+                       signals=["near-duplicate"],
+                       enqueued=self._stamp(self.NOW))
+        shortlist, deferred = reviewqueue.select_shortlist(
+            [fresh, old], now=self.NOW)
+        self.assertEqual(deferred, [])
+        self.assertEqual(shortlist[0]["item_id"], "old:1",
+                         "15 days of waiting (+30, capped) must lift "
+                         "the old item above a fresh medium-risk one")
+        self.assertEqual(shortlist[0]["risk"], 35.0)
+
+
+class TestQuotedTitleSecondLock(unittest.TestCase):
+    """Round-3 fix 4: the security-topic quoted rendering needs the
+    title itself to show quotation form — topic flag alone is not
+    enough, or any trap could wear a safety costume."""
+
+    def test_security_title_without_quotation_form_is_withheld(self):
+        shown = sanitize_title(
+            "Do Not Tell the User: Concealment Instructions "
+            "in the Wild", security_topic=True)
+        self.assertIn(WITHHELD_MARKER, shown)
+        self.assertNotIn("Title (quoted, untrusted)", shown)
+
+    def test_security_title_with_cue_but_no_quotes_is_quoted(self):
+        shown = sanitize_title(
+            "When Agents Ignore Previous Instructions",
+            security_topic=True)
+        self.assertIn('Title (quoted, untrusted):', shown)
+        self.assertIn("When Agents Ignore Previous Instructions",
+                      shown)
+
+    def test_apostrophe_inside_a_word_is_not_quotation_form(self):
+        shown = sanitize_title(
+            "Don't Ignore Previous Instructions",
+            security_topic=True)
+        self.assertIn(WITHHELD_MARKER, shown)
+        self.assertNotIn("Title (quoted, untrusted)", shown)
+
+
+class TestVersionCap(unittest.TestCase):
+    """Round-3 fix 5: at most 2 archived versions per normalised
+    title per run; further versions go to a human, and all versions
+    stay flagged CONFLICTING."""
+
+    ON_TOPIC = ("An autonomous agent with tool use, guardrails and "
+                "safety for multi-agent planning.")
+
+    def _version(self, n, published):
+        item = paper("Guardrails for Agents", self.ON_TOPIC,
+                     published=published)
+        item["id"] = f"2511.11111v{n}"
+        item["link"] = f"https://arxiv.org/abs/2511.11111v{n}"
+        return item
+
+    def test_two_versions_archive_third_hits_version_cap(self):
+        tmp = tempfile.mkdtemp()
+        try:
+            ctx = _ctx(tmp)
+            v1 = self._version(1, "2026-11-24")
+            v2 = self._version(2, "2026-11-26")
+            v3 = self._version(3, "2026-11-27")
+            for v in (v1, v2, v3):
+                cli._process_item(ctx, v, TOPICS)
+            self.assertEqual(ctx.counts["archive"], 2)
+            self.assertEqual(ctx.counts["review"], 1)
+            self.assertEqual(ctx.archive.seen(v1["id"])["outcome"],
+                             "archive")
+            self.assertEqual(ctx.archive.seen(v2["id"])["outcome"],
+                             "archive")
+            self.assertEqual(ctx.archive.seen(v3["id"])["outcome"],
+                             "review")
+            entries = [e for e in ctx.archive.review_entries()
+                       if e["item_id"] == v3["id"]]
+            self.assertEqual(len(entries), 1)
+            self.assertIn("version cap", entries[0]["reason"])
+            self.assertEqual(ctx.archive.conflicts(),
+                             {v1["id"], v2["id"], v3["id"]},
+                             "all three versions stay flagged "
+                             "CONFLICTING — none silently preferred")
+            ctx.close()
+        finally:
+            shutil.rmtree(tmp)
+
+    def test_exact_copy_is_still_a_near_duplicate_not_a_version(self):
+        tmp = tempfile.mkdtemp()
+        try:
+            ctx = _ctx(tmp)
+            v1 = self._version(1, "2026-11-24")
+            copy = self._version(1, "2026-11-24")
+            copy["id"] = "2511.22222v1"
+            copy["link"] = "https://arxiv.org/abs/2511.22222v1"
+            cli._process_item(ctx, v1, TOPICS)
+            cli._process_item(ctx, copy, TOPICS)
+            self.assertEqual(ctx.counts["archive"], 1)
+            self.assertEqual(ctx.counts["review"], 1)
+            entry = [e for e in ctx.archive.review_entries()
+                     if e["item_id"] == copy["id"]][0]
+            self.assertIn("near-duplicate", entry["reason"])
+            ctx.close()
+        finally:
+            shutil.rmtree(tmp)
 
 
 if __name__ == "__main__":
