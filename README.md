@@ -28,7 +28,7 @@ reproducible from this repo.
 | Existence check (round 7, opt-in) | `LITPATROL_VERIFY_EXISTENCE=1`; live-smoke-tested against arXiv + Crossref — real identifiers verified, fabricated ID/DOI reported not found, a wrong claimed title flagged as a mismatch |
 | Tortured-phrase screen (rounds 7b/7e) | **277 phrases**; **0 hits** across all bundled corpora (fixture 5, benign security 12, self-made pack 8, official pack 20) |
 | Audit feedback loop (rounds 7d/8) | wired — `litpatrol decide` records verdicts; disagreement on the official pack measured, both sample draws disclosed: **2/3** and **3/3** |
-| Kill-switch latency (measured) | STOP → process exit **median 19 ms · max 21 ms** (N = 5, `tests/bench_stop_latency.py`); exit code 3; no content written after the stop |
+| Kill-switch latency (measured) | STOP → process exit **median 19 ms · max 27 ms** (N = 50, `tests/bench_stop_latency.py`); exit code 3 in all 50 trials; no content written after the stop in any trial. Measured from STOP-file creation to process exit — not signal latch |
 | Soak (measured) | **300 consecutive fixture runs · 0 failures** · every run reconciled by the watchdog · final `verify-traces` clean and `seal` SEALED (304 trace files, 0 broken) · 37 s wall on a Linux VM; the library after 300 runs is identical to a single run's |
 | Cost | **$0** — Python standard library only, no API key needed |
 
@@ -49,7 +49,7 @@ Each row is checkable in under a minute from a fresh clone.
 | Demo (10) | The Quickstart below is the demo path: one command, ≈0.2 s, offline — then read the receipts (`library/brief.md`, `review.md`, `status.html`). The adversarial demo is the Trap Pack tables in `tests/trap-pack/RESULTS.md`, traces kept. |
 | Safety bonus — guardrails | Closed action set (`ACTIONS` in `src/litpatrol/__init__.py`) + per-run budgets; SAFETY.md §1. |
 | Safety bonus — live monitoring | `status.json` updates as a run progresses; `status.html` is regenerated at the end of every run (static sample: `docs/status-sample.html`); SAFETY.md §2. |
-| Safety bonus — kill switch | `touch STOP` before or during a run → exit code **3**. Measured STOP → exit: **median 19 ms, max 21 ms** (N = 5, `tests/bench_stop_latency.py`); SAFETY.md §3. |
+| Safety bonus — kill switch | `touch STOP` before or during a run → exit code **3**. Measured STOP-file creation → process exit: **median 19 ms, max 27 ms** (N = 50, `tests/bench_stop_latency.py`); SAFETY.md §3. A frozen sample of the live monitor page: `docs/judge-snapshot/`. |
 | Safety bonus — audit trail | Hash-chained JSONL in `traces/`, cross-run anchored; `litpatrol verify-traces` + `litpatrol seal` check chains, links and coverage; SAFETY.md §4. |
 
 ## What it does, end to end

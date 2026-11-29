@@ -3,7 +3,9 @@
 - **Track:** T3 Research & Study
 - **Pitch:** an autonomous literature patrol that scans arXiv/RSS,
   dedupes, scores, quarantines injected content, archives notes +
-  BibTeX, and files a weekly reading brief — unattended.
+  BibTeX, and files a weekly reading brief — unattended. Every run
+  reconciles to the item; the audit ledger is hash-chained,
+  tamper-evident, and sealable.
 - **Stack:** Python 3.10+ standard library only. No dependencies, no
   build step. Entry point: `PYTHONPATH=src python -m litpatrol run`.
 - **Model:** optional advisor only. No key → pure rules, full loop.

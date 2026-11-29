@@ -94,17 +94,18 @@ fraudulent — and the closed action set bounds everything else.
   off-topic documents that skip — most items reach a write
   checkpoint, as a hostile feed would), starts a run over it, and
   creates the STOP file mid-run, after 45 items have been seen.
-  Over 5 trials on this Linux VM the process exited 3 in
-  **median 19 ms, max 21 ms** from STOP creation. The semantics
-  those numbers measure: STOP is honoured at the next write
-  checkpoint, and an in-flight item whose write has not begun is
-  discarded unwritten and unrecorded. In all 5 trials exactly
-  one decision was recorded after the STOP instant — the
-  in-flight item's, a skip each time (a skip makes no guarded
-  write, so it may complete) — one further item was seen after
-  the stop and left no decision behind, no note or quarantine
-  file was written after the STOP instant, and no decision
-  follows the trace's `killed` event. (`status.json` and the
+  Over 50 trials on this Linux VM the process exited 3 in
+  **median 19 ms, max 27 ms** from STOP creation (the latency
+  measured is STOP-file creation to process exit — not signal
+  latch). The semantics those numbers measure: STOP is honoured
+  at the next write checkpoint, and an in-flight item whose
+  write has not begun is discarded unwritten and unrecorded.
+  In 39 of the 50 trials exactly one decision was recorded
+  after the STOP instant — the in-flight item's, a skip each
+  time (a skip makes no guarded write, so it may complete);
+  in the other 11 trials, none. In no trial was a note or
+  quarantine file written after the STOP instant, and in no
+  trial does a decision follow the trace's `killed` event. (`status.json` and the
   trace itself are written after the stop by design: they are
   the heartbeat recording the KILLED state and the audit log
   recording the kill.)
