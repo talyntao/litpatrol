@@ -228,9 +228,21 @@ def _fresh_copy():
     tmp = tempfile.mkdtemp()
     dest = os.path.join(tmp, "litpatrol")
     shutil.copytree(ROOT, dest, ignore=shutil.ignore_patterns(
-        "data", "traces", "library", "quarantine", "__pycache__", ".git"))
+        "data", "traces", "library", "quarantine", "__pycache__", ".git",
+        "review.md", "status.json", "status.html", "verdicts.jsonl"))
     os.makedirs(os.path.join(dest, "traces"), exist_ok=True)
     open(os.path.join(dest, "traces", ".gitkeep"), "w").close()
+    # The working tree's review.md is generated state: any run in the
+    # checkout re-renders it with that run's queue, and the queue
+    # imports legacy entries from it on first render — copying it
+    # would let one run's queue contaminate every test. Start each
+    # copy from the canonical empty queue (the legacy header, no
+    # entries) so the suite is hermetic in any checkout state.
+    with open(os.path.join(dest, "review.md"), "w", encoding="utf-8") as fh:
+        fh.write("# LitPatrol review queue\n\n"
+                 "Items the agent would not decide alone: grey-zone scores,\n"
+                 "near-duplicates, and quarantined items it refused to act on.\n"
+                 "Each entry names the reason. Nothing here was archived.\n")
     return tmp, dest
 
 

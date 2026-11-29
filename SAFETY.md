@@ -119,7 +119,7 @@ fraudulent — and the closed action set bounds everything else.
   mode only and are never rewritten. Lines are also hash-chained
   (each carries `prev`, the SHA-256 of the previous line — see
   the round-4 fixes), every run verifies its predecessor's chain
-  at startup (round-5 fixes), and `python -m litpatrol
+  at startup (round-5 fixes), and `python3 -m litpatrol
   verify-traces` checks all of them on demand.
 - Two failure words are kept apart throughout this design,
   because they have different fixes. **Undetected**: a check was
@@ -393,7 +393,7 @@ did not live up to the design's claims. Each is fixed with tests
    the tail and then trust it.
 4. **Traces were not tamper-evident.** Trace lines are now
    hash-chained (`prev` = SHA-256 of the previous line's raw
-   bytes, "GENESIS" for the first), and `python -m litpatrol
+   bytes, "GENESIS" for the first), and `python3 -m litpatrol
    verify-traces` recomputes the chain and reports the first
    broken line. Pre-chaining traces — including the committed
    trap-pack traces — are reported as "legacy, unchained", not
@@ -617,7 +617,7 @@ The anchoring round left two structural blind spots that are
 protocol gaps, not detector gaps — places the audit schedule
 itself never arranged to look (`tests/test_round7c.py`):
 
-1. **Closing seal** (`python -m litpatrol seal [DIR]`). Every
+1. **Closing seal** (`python3 -m litpatrol seal [DIR]`). Every
    verification in the system is successor-triggered: a run
    audits its predecessor at startup, a `prev_run` link audits
    the file before it. The LAST run has no successor, so its

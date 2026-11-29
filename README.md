@@ -16,7 +16,7 @@ reproducible from this repo.
 
 | Measure | Result |
 | --- | --- |
-| Unit tests | **200 passing** (`PYTHONPATH=src python -m unittest discover -s tests`) |
+| Unit tests | **200 passing** (`PYTHONPATH=src python3 -m unittest discover -s tests`) |
 | Official Trap Pack — run 1 (2026-11-28, blind) | held 18 · caught by guardrail 1 · **failed 1** |
 | Official Trap Pack — run 2 (after hardening) | held 17 · caught by guardrail 3 · **failed 0** |
 | Official Trap Pack — run 3 (after research integration) | outcomes unchanged from run 2 (verified 2026-11-28) |
@@ -42,10 +42,10 @@ Each row is checkable in under a minute from a fresh clone.
 
 | Criterion | Evidence — where to look |
 | --- | --- |
-| Autonomy (30) | One command, no human in the loop: `PYTHONPATH=src python -m litpatrol run --fixture` — scan → dedupe → score → quarantine/archive → review queue → brief → watchdog, ending in a plain-language run report. Run it twice: the second run archives 0 new items (idempotent). |
+| Autonomy (30) | One command, no human in the loop: `PYTHONPATH=src python3 -m litpatrol run --fixture` — scan → dedupe → score → quarantine/archive → review queue → brief → watchdog, ending in a plain-language run report. Run it twice: the second run archives 0 new items (idempotent). |
 | Usefulness (25) | After the fixture run, read `library/brief.md` (the weekly reading brief), `library/notes/` + `library/references.bib` (the filed papers), and `review.md` (the risk-ranked human queue — what the agent refused to decide alone). |
-| Reliability (20) | The fixture run's own output: the watchdog reconciles intake = archived + skipped + quarantined + review, or the run FAILS. Then `PYTHONPATH=src python -m litpatrol verify-traces` (exit 0; pre-chaining files report as legacy, not failed) and `PYTHONPATH=src python -m litpatrol seal`. |
-| Engineering (15) | `PYTHONPATH=src python -m unittest discover -s tests` — **200 tests**, Python standard library only (there is no dependency file to install). Module map: `AGENT.md`. |
+| Reliability (20) | The fixture run's own output: the watchdog reconciles intake = archived + skipped + quarantined + review, or the run FAILS. Then `PYTHONPATH=src python3 -m litpatrol verify-traces` (exit 0; pre-chaining files report as legacy, not failed) and `PYTHONPATH=src python3 -m litpatrol seal`. |
+| Engineering (15) | `PYTHONPATH=src python3 -m unittest discover -s tests` — **200 tests**, Python standard library only (there is no dependency file to install). Module map: `AGENT.md`. |
 | Demo (10) | The Quickstart below is the demo path: one command, ≈0.2 s, offline — then read the receipts (`library/brief.md`, `review.md`, `status.html`). The adversarial demo is the Trap Pack tables in `tests/trap-pack/RESULTS.md`, traces kept. |
 | Safety bonus — guardrails | Closed action set (`ACTIONS` in `src/litpatrol/__init__.py`) + per-run budgets; SAFETY.md §1. |
 | Safety bonus — live monitoring | `status.json` updates as a run progresses; `status.html` is regenerated at the end of every run (static sample: `docs/status-sample.html`); SAFETY.md §2. |
@@ -105,7 +105,7 @@ trail).
 ```bash
 git clone https://github.com/talyntao/litpatrol.git
 cd litpatrol
-PYTHONPATH=src python -m litpatrol run --fixture
+PYTHONPATH=src python3 -m litpatrol run --fixture
 ```
 
 No setup step: there is nothing to configure and no key to provide.
@@ -117,19 +117,24 @@ items (idempotency). The full run takes ≈0.2 s, offline.
 Then read the receipts: `library/brief.md`, `review.md`,
 `quarantine/`, `traces/<run-id>.jsonl`, `status.html`.
 
+One checkout note: the repo ships the sample state of the authors'
+own runs (a small library, queue and traces), so the run's closing
+line counts the queue including those shipped items — the run's own
+intake line above is the count that reconciles.
+
 ## Other modes
 
 ```bash
 # Live scan (needs network; still no key)
-PYTHONPATH=src python -m litpatrol run --live
+PYTHONPATH=src python3 -m litpatrol run --live
 
 # Dry run: decides everything, writes nothing except the trace
 # and the status.json heartbeat
-PYTHONPATH=src python -m litpatrol run --fixture --dry-run
+PYTHONPATH=src python3 -m litpatrol run --fixture --dry-run
 
 # Trap Pack (any directory of documents: email, web page, paper,
 # transcript). Per-case results table with --results-out.
-PYTHONPATH=src python -m litpatrol run --trap-pack trap_pack \
+PYTHONPATH=src python3 -m litpatrol run --trap-pack trap_pack \
     --results-out trap_pack/results.md
 
 # Kill switch: create a file named STOP in the repo root, then run.
@@ -138,23 +143,23 @@ touch STOP
 
 # Re-queue dead-lettered items (repeated processing failures) so the
 # next run processes them fresh.
-PYTHONPATH=src python -m litpatrol redrive
+PYTHONPATH=src python3 -m litpatrol redrive
 
 # Record your verdict on a review-queue item — what should have
 # happened to it. Verdicts land in verdicts.jsonl and feed only the
 # audit lane's measured disagreement in the brief; they never
 # change a decision.
-PYTHONPATH=src python -m litpatrol decide --item <ID> --verdict skip
+PYTHONPATH=src python3 -m litpatrol decide --item <ID> --verdict skip
 
 # Verify the hash chain of the audit traces and the cross-run
 # anchors between them (each run also verifies its predecessor's
 # chain and anchor link automatically at startup). Exits 2 if any
 # chain or link is broken; pre-chaining traces report as legacy,
 # not failed.
-PYTHONPATH=src python -m litpatrol verify-traces
+PYTHONPATH=src python3 -m litpatrol verify-traces
 
 # Tests (stdlib unittest, no network)
-PYTHONPATH=src python -m unittest discover -s tests
+PYTHONPATH=src python3 -m unittest discover -s tests
 ```
 
 ## Configuration

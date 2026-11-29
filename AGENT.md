@@ -7,7 +7,7 @@
   reconciles to the item; the audit ledger is hash-chained,
   tamper-evident, and sealable.
 - **Stack:** Python 3.10+ standard library only. No dependencies, no
-  build step. Entry point: `PYTHONPATH=src python -m litpatrol run`.
+  build step. Entry point: `PYTHONPATH=src python3 -m litpatrol run`.
 - **Model:** optional advisor only. No key → pure rules, full loop.
   With a key: OpenAI-compatible chat completions
   (`LITPATROL_LLM_API_KEY` / `LITPATROL_LLM_BASE_URL` /
@@ -81,8 +81,8 @@ non-transient failures in any mix of classes, so alternating
 failure modes cannot dodge both thresholds. At most 2 versions of
 one normalised title are archived per run; further versions go to
 the review queue ("version cap").
-`python -m litpatrol redrive` re-queues dead-lettered items.
-`python -m litpatrol decide --item <ID> --verdict <outcome>` records
+`python3 -m litpatrol redrive` re-queues dead-lettered items.
+`python3 -m litpatrol decide --item <ID> --verdict <outcome>` records
 the operator's verdict on a queued item into `verdicts.jsonl`; the
 audit lane's disagreement is computed from those verdicts and
 reported in the brief — measured only, never fed back into scoring.
