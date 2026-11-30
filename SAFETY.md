@@ -110,6 +110,17 @@ fraudulent — and the closed action set bounds everything else.
   the heartbeat recording the KILLED state and the audit log
   recording the kill.)
 
+  The same measurement as a table:
+
+  | Fact | Value |
+  | --- | --- |
+  | Trials | 50 |
+  | Latency, STOP creation → process exit | median 19 ms · max 27 ms |
+  | Exit code 3 | 50 / 50 |
+  | Content written after the STOP instant | 0 / 50 |
+  | Decisions recorded after the STOP instant | one in-flight skip in 39 trials, none in 11; none after the `killed` event |
+  | Method | live run over a 300-document hostile feed, STOP created mid-run — not a signal latch, not a replay |
+
 ## 4. Audit trail (+1)
 
 - Append-only JSONL, one file per run: `traces/<run-id>.jsonl`

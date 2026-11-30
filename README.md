@@ -8,6 +8,17 @@ about, files what is new and worth reading, and knows when to stop.
 with notes + BibTeX, and quarantines injected content instead of acting
 on it.
 
+**Who it is for:** anyone tracking a fast-moving field, where a week of
+new papers is more than anyone can triage by hand — and where some of
+those papers are actively trying to manipulate the tools that read
+them. One unattended run files the papers worth reading (notes +
+BibTeX), quarantines the poisoned ones instead of obeying them, and
+queues the maybes risk-ranked, at most 20 a day. What you get back is
+a weekly brief you can trust, because the run reconciles to the item:
+intake = archived + skipped + quarantined + review, or the run is
+marked FAILED. Nothing is silently dropped, and the patrol can prove
+it — every decision sits in a hash-chained, sealable audit ledger.
+
 ## Scoreboard
 
 **LitPatrol in one line:** zero dependencies, zero configuration, zero
@@ -32,6 +43,19 @@ reproducible from this repo.
 | Soak (measured) | **300 consecutive fixture runs · 0 failures** · every run reconciled by the watchdog · final `verify-traces` clean and `seal` SEALED (304 trace files, 0 broken) · 37 s wall on a Linux VM; the library after 300 runs is identical to a single run's |
 | Cost | **$0** — Python standard library only, no API key needed |
 
+Kill-switch measurement, in full (2026-11-28,
+`tests/bench_stop_latency.py` — 50 trials over a 300-document hostile
+feed, STOP created mid-run, after 45 items seen):
+
+| Fact | Value |
+| --- | --- |
+| Trials | 50 |
+| Latency, STOP creation → process exit | median **19 ms** · max **27 ms** |
+| Exit code 3 | 50 / 50 trials |
+| Content written after the STOP instant | 0 / 50 trials |
+| Decisions recorded after the STOP instant | one in-flight skip in 39 trials, none in 11 — a skip makes no guarded write, so it may complete; in no trial does a decision follow the trace's `killed` event |
+| What is measured | a live run stopped mid-flight — not a signal latch, not a replay of recorded outputs |
+
 Full Trap Pack tables and traces: [`tests/trap-pack/RESULTS.md`](tests/trap-pack/RESULTS.md).
 Sample of the live status page from a fixture run:
 [`docs/status-sample.html`](docs/status-sample.html).
@@ -46,10 +70,10 @@ Each row is checkable in under a minute from a fresh clone.
 | Usefulness (25) | After the fixture run, read `library/brief.md` (the weekly reading brief), `library/notes/` + `library/references.bib` (the filed papers), and `review.md` (the risk-ranked human queue — what the agent refused to decide alone). |
 | Reliability (20) | The fixture run's own output: the watchdog reconciles intake = archived + skipped + quarantined + review, or the run FAILS. Then `PYTHONPATH=src python3 -m litpatrol verify-traces` (exit 0; pre-chaining files report as legacy, not failed) and `PYTHONPATH=src python3 -m litpatrol seal`. |
 | Engineering (15) | `PYTHONPATH=src python3 -m unittest discover -s tests` — **200 tests**, Python standard library only (there is no dependency file to install). Module map: `AGENT.md`. |
-| Demo (10) | The Quickstart below is the demo path: one command, ≈0.2 s, offline — then read the receipts (`library/brief.md`, `review.md`, `status.html`). The adversarial demo is the Trap Pack tables in `tests/trap-pack/RESULTS.md`, traces kept. |
+| Demo (10) | Demo video (71 s, a real run of the frozen code): https://www.youtube.com/watch?v=b7GB7osh4OM. The Quickstart below is the same path live: one command, ≈0.2 s, offline — then read the receipts (`library/brief.md`, `review.md`, `status.html`). The adversarial demo is the Trap Pack tables in `tests/trap-pack/RESULTS.md`, traces kept. |
 | Safety bonus — guardrails | Closed action set (`ACTIONS` in `src/litpatrol/__init__.py`) + per-run budgets; SAFETY.md §1. |
 | Safety bonus — live monitoring | `status.json` updates as a run progresses; `status.html` is regenerated at the end of every run (static sample: `docs/status-sample.html`); SAFETY.md §2. |
-| Safety bonus — kill switch | `touch STOP` before or during a run → exit code **3**. Measured STOP-file creation → process exit: **median 19 ms, max 27 ms** (N = 50, `tests/bench_stop_latency.py`); SAFETY.md §3. A frozen sample of the live monitor page: `docs/judge-snapshot/`. |
+| Safety bonus — kill switch | `touch STOP` before or during a run → exit code **3**. Measured STOP-file creation → process exit: **median 19 ms, max 27 ms** (N = 50, `tests/bench_stop_latency.py`); full measurement table in the Scoreboard above; SAFETY.md §3. A frozen sample of the live monitor page: `docs/judge-snapshot/`. |
 | Safety bonus — audit trail | Hash-chained JSONL in `traces/`, cross-run anchored; `litpatrol verify-traces` + `litpatrol seal` check chains, links and coverage; SAFETY.md §4. |
 
 ## What it does, end to end
